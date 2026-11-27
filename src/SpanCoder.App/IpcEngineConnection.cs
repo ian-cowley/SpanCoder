@@ -256,7 +256,13 @@ namespace SpanCoder.App
                         throw new InvalidDataException("IPC header parse error.");
                     }
 
+                    const int maxIpcMessageBytes = 64 * 1024 * 1024;
                     int messageLength = header.Length;
+                    if (messageLength < BinaryMessageSerializer.HeaderSize || messageLength > maxIpcMessageBytes)
+                    {
+                        throw new InvalidDataException($"Invalid IPC message length: {messageLength}");
+                    }
+
                     byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(messageLength);
                     try
                     {

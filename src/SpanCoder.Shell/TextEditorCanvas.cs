@@ -15,7 +15,7 @@ using Glacier.Graphics;
 using Glacier.Graphics.Raster;
 using Glacier.Graphics.Text;
 using Glacier.Graphics.Vector;
-using Glacier.Windowing;
+using Glacier.Desktop.Windowing;
 using GFont = Glacier.Graphics.Text.Font;
 using GPaint = Glacier.Graphics.Paint;
 using GRgba32 = Glacier.Graphics.Rgba32;

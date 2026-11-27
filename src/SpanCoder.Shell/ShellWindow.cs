@@ -17,7 +17,7 @@ using Avalonia.Controls.Templates;
 using SpanCoder.Contracts;
 using System.Buffers;
 using Avalonia.Styling;
-using Glacier.Windowing;
+using Glacier.Desktop.Windowing;
 
 
 namespace SpanCoder.Shell

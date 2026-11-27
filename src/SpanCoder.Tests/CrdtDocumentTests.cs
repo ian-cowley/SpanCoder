@@ -113,5 +113,56 @@ namespace SpanCoder.Tests
             Assert.Contains("!", textA);
             Assert.Contains("?", textA);
         }
+
+        [Fact]
+        public void TestOutOfOrderRemoteDelete_PreservesTombstoneWhenInsertArrives()
+        {
+            var doc = new CrdtDocument("clientA");
+            int[] pos = new[] { 5000 };
+
+            bool appliedDelFirst = doc.ApplyRemoteDelete(new CollabDeleteMessage
+            {
+                Position = pos,
+                ClientId = "clientB"
+            });
+            Assert.False(appliedDelFirst);
+
+            bool appliedInsLate = doc.ApplyRemoteInsert(new CollabInsertMessage
+            {
+                Position = pos,
+                Value = 'X',
+                ClientId = "clientB",
+                Clock = 1
+            });
+            Assert.True(appliedInsLate);
+            Assert.Equal("", doc.GetText());
+        }
+
+        [Fact]
+        public void TestConcurrentSamePositionTieBreak_UsesLamportClockDeterministically()
+        {
+            var doc1 = new CrdtDocument("observer1");
+            var doc2 = new CrdtDocument("observer2");
+            int[] pos = new[] { 5000 };
+
+            var msgEarlyLowClock = new CollabInsertMessage { Position = pos, Value = 'B', ClientId = "clientZ", Clock = 1 };
+            var msgHigherClock = new CollabInsertMessage { Position = pos, Value = 'A', ClientId = "clientA", Clock = 2 };
+
+            doc1.ApplyRemoteInsert(msgEarlyLowClock);
+            doc1.ApplyRemoteInsert(msgHigherClock);
+
+            doc2.ApplyRemoteInsert(msgHigherClock);
+            doc2.ApplyRemoteInsert(msgEarlyLowClock);
+
+            Assert.Equal("BA", doc1.GetText());
+            Assert.Equal(doc1.GetText(), doc2.GetText());
+        }
+
+        [Fact]
+        public void TestGeneratePositionBetween_InvertedBoundsThrowsArgumentException()
+        {
+            Assert.Throws<ArgumentException>(() =>
+                CrdtDocument.GeneratePositionBetween(new[] { 10, 5000 }, new[] { 10 }));
+        }
     }
 }

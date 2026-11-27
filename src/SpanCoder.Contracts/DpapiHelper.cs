@@ -127,7 +127,56 @@ namespace SpanCoder.Contracts
 
         #region Cross-platform AES Fallback
 
-        private static readonly byte[] MagicHeader = new byte[] { 0x53, 0x50, 0x4E, 0x01 }; // "SPN" + version 1
+        private static readonly byte[] MagicHeader = new byte[] { 0x53, 0x50, 0x4E, 0x01 }; // "SPN" + version 1 (legacy CBC)
+        private static readonly byte[] MagicHeaderV2 = new byte[] { 0x53, 0x50, 0x4E, 0x02 }; // "SPN" + version 2 (AES-GCM)
+        private static readonly object KeyFileLock = new();
+
+        private static byte[] GetOrCreateLocalAesKey()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrWhiteSpace(appData))
+            {
+                appData = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            }
+            string keyDir = Path.Combine(appData, "SpanCoder");
+            string keyPath = Path.Combine(keyDir, "local.key");
+
+            lock (KeyFileLock)
+            {
+                if (File.Exists(keyPath))
+                {
+                    byte[] existing = File.ReadAllBytes(keyPath);
+                    if (existing.Length == 32)
+                    {
+                        return existing;
+                    }
+                    CryptographicOperations.ZeroMemory(existing);
+                }
+
+                Directory.CreateDirectory(keyDir);
+                byte[] newKey = new byte[32];
+                RandomNumberGenerator.Fill(newKey);
+                string tempPath = Path.Combine(keyDir, $"local.key.{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    File.WriteAllBytes(tempPath, newKey);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                    File.Move(tempPath, keyPath, overwrite: true);
+                }
+                catch
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        try { File.Delete(tempPath); } catch { }
+                    }
+                    throw;
+                }
+                return newKey;
+            }
+        }
 
         private static byte[] GetFallbackKey()
         {
@@ -144,40 +193,76 @@ namespace SpanCoder.Contracts
 
         private static string EncryptFallback(string plainText)
         {
+            byte[]? key = null;
+            byte[]? plainBytes = null;
             try
             {
-                using var aes = Aes.Create();
-                aes.Key = GetFallbackKey();
-                
-                byte[] iv = new byte[16];
-                RandomNumberGenerator.Fill(iv);
-                aes.IV = iv;
+                key = GetOrCreateLocalAesKey();
+                plainBytes = Encoding.UTF8.GetBytes(plainText);
 
-                using var ms = new MemoryStream();
-                ms.Write(MagicHeader, 0, MagicHeader.Length); // Write magic header
-                ms.Write(iv, 0, 16); // Prepend the random IV
-                
-                using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                byte[] nonce = new byte[12];
+                RandomNumberGenerator.Fill(nonce);
+                byte[] tag = new byte[16];
+                byte[] cipherBytes = new byte[plainBytes.Length];
+
+                using (var aesGcm = new AesGcm(key, 16))
                 {
-                    byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
-                    cs.Write(plainBytes, 0, plainBytes.Length);
+                    aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag);
                 }
-                return Convert.ToBase64String(ms.ToArray());
+
+                byte[] output = new byte[MagicHeaderV2.Length + nonce.Length + tag.Length + cipherBytes.Length];
+                Buffer.BlockCopy(MagicHeaderV2, 0, output, 0, MagicHeaderV2.Length);
+                Buffer.BlockCopy(nonce, 0, output, MagicHeaderV2.Length, nonce.Length);
+                Buffer.BlockCopy(tag, 0, output, MagicHeaderV2.Length + nonce.Length, tag.Length);
+                Buffer.BlockCopy(cipherBytes, 0, output, MagicHeaderV2.Length + nonce.Length + tag.Length, cipherBytes.Length);
+                return Convert.ToBase64String(output);
             }
             catch (Exception ex)
             {
                 SpanCoderDiagnostics.LogError($"[DpapiHelper] Fallback encryption failed: {ex.Message}", ex);
                 return "";
             }
+            finally
+            {
+                if (plainBytes != null) CryptographicOperations.ZeroMemory(plainBytes);
+                if (key != null) CryptographicOperations.ZeroMemory(key);
+            }
         }
 
         private static string DecryptFallback(string cipherText)
         {
+            byte[]? key = null;
+            byte[]? plainBytes = null;
             try
             {
                 byte[] cipherBytes = Convert.FromBase64String(cipherText);
 
-                // Check if it starts with MagicHeader
+                bool hasV2 = cipherBytes.Length >= MagicHeaderV2.Length + 12 + 16 &&
+                             cipherBytes[0] == MagicHeaderV2[0] &&
+                             cipherBytes[1] == MagicHeaderV2[1] &&
+                             cipherBytes[2] == MagicHeaderV2[2] &&
+                             cipherBytes[3] == MagicHeaderV2[3];
+                if (hasV2)
+                {
+                    key = GetOrCreateLocalAesKey();
+                    int nonceOffset = MagicHeaderV2.Length;
+                    int tagOffset = nonceOffset + 12;
+                    int payloadOffset = tagOffset + 16;
+                    int payloadLen = cipherBytes.Length - payloadOffset;
+
+                    plainBytes = new byte[payloadLen];
+                    using (var aesGcm = new AesGcm(key, 16))
+                    {
+                        aesGcm.Decrypt(
+                            cipherBytes.AsSpan(nonceOffset, 12),
+                            cipherBytes.AsSpan(payloadOffset, payloadLen),
+                            cipherBytes.AsSpan(tagOffset, 16),
+                            plainBytes);
+                    }
+                    return Encoding.UTF8.GetString(plainBytes);
+                }
+
+                // Legacy V1 CBC decryption (read-only compatibility for existing blobs)
                 bool hasMagic = cipherBytes.Length >= MagicHeader.Length + 16;
                 if (hasMagic)
                 {
@@ -225,6 +310,11 @@ namespace SpanCoder.Contracts
             catch
             {
                 return "";
+            }
+            finally
+            {
+                if (plainBytes != null) CryptographicOperations.ZeroMemory(plainBytes);
+                if (key != null) CryptographicOperations.ZeroMemory(key);
             }
         }
 

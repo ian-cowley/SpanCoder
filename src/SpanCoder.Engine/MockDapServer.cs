@@ -35,7 +35,13 @@ namespace SpanCoder.Engine
                     string header = Encoding.ASCII.GetString(headerLineBuffer, 0, lineLen);
                     if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     {
-                        int contentLength = int.Parse(header.Substring("Content-Length:".Length).Trim());
+                        const int maxDapMessageBytes = 16 * 1024 * 1024;
+                        if (!int.TryParse(header.Substring("Content-Length:".Length).Trim(), out int contentLength) ||
+                            contentLength <= 0 ||
+                            contentLength > maxDapMessageBytes)
+                        {
+                            break;
+                        }
 
                         while (true)
                         {

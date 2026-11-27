@@ -31,6 +31,7 @@ namespace SpanCoder.Contracts
         public string ClientId { get; }
         public int Clock { get; private set; }
         public List<CrdtNodeState> Nodes { get; } = new List<CrdtNodeState>();
+        private readonly HashSet<(int[] Position, string ClientId)> _pendingDeletes = new(PendingDeleteComparer.Instance);
         private readonly object _lock = new object();
 
         public CrdtDocument(string clientId)
@@ -44,6 +45,7 @@ namespace SpanCoder.Contracts
             lock (_lock)
             {
                 Nodes.Clear();
+                _pendingDeletes.Clear();
                 Nodes.AddRange(states);
                 SortNodes();
             }
@@ -153,13 +155,16 @@ namespace SpanCoder.Contracts
                 var existing = FindNodeIndex(msg.Position, msg.ClientId);
                 if (existing >= 0) return false;
 
+                bool pendingDeleted = _pendingDeletes.Remove((msg.Position, msg.ClientId));
+                if (msg.Clock > Clock) Clock = msg.Clock;
+
                 var newNode = new CrdtNodeState
                 {
-                    Position = msg.Position,
+                    Position = (int[])msg.Position.Clone(),
                     Value = msg.Value,
                     ClientId = msg.ClientId,
                     Clock = msg.Clock,
-                    IsDeleted = false
+                    IsDeleted = pendingDeleted
                 };
 
                 InsertSorted(newNode);
@@ -180,7 +185,11 @@ namespace SpanCoder.Contracts
                         node.IsDeleted = true;
                         return true;
                     }
+                    return false;
                 }
+
+                // Buffer out-of-order tombstone so a later-arriving insert stays deleted.
+                _pendingDeletes.Add(((int[])msg.Position.Clone(), msg.ClientId));
                 return false;
             }
         }
@@ -224,6 +233,11 @@ namespace SpanCoder.Contracts
 
         public static int[] GeneratePositionBetween(int[]? prev, int[]? next)
         {
+            if (prev != null && next != null && PositionComparer.Instance.Compare(prev, next) >= 0)
+            {
+                throw new ArgumentException("Lower bound position must be strictly less than upper bound position.");
+            }
+
             var A = prev ?? new int[] { 0 };
             var B = next ?? new int[] { Base };
 
@@ -239,6 +253,11 @@ namespace SpanCoder.Contracts
                     result.Add(a);
                     i++;
                     continue;
+                }
+
+                if (b < a)
+                {
+                    throw new ArgumentException("Invalid CRDT position bounds.");
                 }
 
                 if (b - a > 1)
@@ -275,24 +294,31 @@ namespace SpanCoder.Contracts
 
         private int FindNodeIndex(int[] position, string clientId)
         {
-            var dummy = new CrdtNodeState { Position = position, ClientId = clientId };
-            int idx = Nodes.BinarySearch(dummy, NodeComparer.Instance);
-            if (idx >= 0)
+            int lo = 0;
+            int hi = Nodes.Count - 1;
+            int matchPosIdx = -1;
+            while (lo <= hi)
             {
-                // Verify exact match (BinarySearch on NodeComparer handles sorting order, but double-check)
-                var found = Nodes[idx];
-                if (found.ClientId == clientId && PositionComparer.Instance.Compare(found.Position, position) == 0)
+                int mid = lo + ((hi - lo) >> 1);
+                int cmp = PositionComparer.Instance.Compare(Nodes[mid].Position, position);
+                if (cmp == 0)
                 {
-                    return idx;
+                    matchPosIdx = mid;
+                    break;
                 }
+                if (cmp < 0) lo = mid + 1;
+                else hi = mid - 1;
             }
-            // Fallback scan if binary search missed due to concurrent updates
-            for (int i = 0; i < Nodes.Count; i++)
+
+            if (matchPosIdx >= 0)
             {
-                var n = Nodes[i];
-                if (n.ClientId == clientId && PositionComparer.Instance.Compare(n.Position, position) == 0)
+                for (int i = matchPosIdx; i >= 0 && PositionComparer.Instance.Compare(Nodes[i].Position, position) == 0; i--)
                 {
-                    return i;
+                    if (Nodes[i].ClientId == clientId) return i;
+                }
+                for (int i = matchPosIdx + 1; i < Nodes.Count && PositionComparer.Instance.Compare(Nodes[i].Position, position) == 0; i++)
+                {
+                    if (Nodes[i].ClientId == clientId) return i;
                 }
             }
             return -1;
@@ -315,7 +341,27 @@ namespace SpanCoder.Contracts
 
                 int cmp = PositionComparer.Instance.Compare(x.Position, y.Position);
                 if (cmp != 0) return cmp;
+                int clockCmp = x.Clock.CompareTo(y.Clock);
+                if (clockCmp != 0) return clockCmp;
                 return string.Compare(x.ClientId, y.ClientId, StringComparison.Ordinal);
+            }
+        }
+
+        private sealed class PendingDeleteComparer : IEqualityComparer<(int[] Position, string ClientId)>
+        {
+            public static readonly PendingDeleteComparer Instance = new();
+
+            public bool Equals((int[] Position, string ClientId) x, (int[] Position, string ClientId) y) =>
+                string.Equals(x.ClientId, y.ClientId, StringComparison.Ordinal) &&
+                PositionComparer.Instance.Compare(x.Position, y.Position) == 0;
+
+            public int GetHashCode((int[] Position, string ClientId) obj)
+            {
+                var hc = new HashCode();
+                hc.Add(obj.ClientId, StringComparer.Ordinal);
+                foreach (int p in obj.Position)
+                    hc.Add(p);
+                return hc.ToHashCode();
             }
         }
     }

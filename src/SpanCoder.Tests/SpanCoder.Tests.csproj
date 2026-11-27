@@ -32,9 +32,13 @@
     <ProjectReference Include="..\..\tools\SpanCoder.SourceGenerators\SpanCoder.SourceGenerators.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <PackageReference Include="Glacier.Graphics" Version="1.1.0" />
-    <PackageReference Include="Glacier.Windowing" Version="1.1.0" />
+  <ItemGroup Condition="Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') and '$(UseLocalProjectReferences)' != 'false'">
+    <ProjectReference Include="..\..\..\Glacier.Graphics\src\Glacier.Graphics\Glacier.Graphics.csproj" />
+    <ProjectReference Include="..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') or '$(UseLocalProjectReferences)' == 'false'">
+    <PackageReference Include="Glacier.Graphics" Version="1.2.1" />
+    <PackageReference Include="Glacier.Desktop" Version="1.2.1" />
   </ItemGroup>
 
 </Project>

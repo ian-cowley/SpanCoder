@@ -237,6 +237,13 @@ namespace SpanCoder.App
                     return;
                 }
 
+                const int maxExtensionMessageBytes = 64 * 1024 * 1024;
+                if (header.Length < BinaryMessageSerializer.HeaderSize || header.Length > maxExtensionMessageBytes)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Rejected invalid registration frame length: {header.Length}");
+                    return;
+                }
+
                 byte[] payload = new byte[header.Length];
                 Array.Copy(headerBuffer, 0, payload, 0, headerBuffer.Length);
                 if (header.Length > headerBuffer.Length)
@@ -270,6 +277,11 @@ namespace SpanCoder.App
                     if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out header))
                     {
                         throw new InvalidDataException("Invalid binary header from extension");
+                    }
+
+                    if (header.Length < BinaryMessageSerializer.HeaderSize || header.Length > maxExtensionMessageBytes)
+                    {
+                        throw new InvalidDataException($"Invalid extension frame length: {header.Length}");
                     }
 
                     payload = new byte[header.Length];

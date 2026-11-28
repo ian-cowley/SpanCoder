@@ -14,8 +14,6 @@ namespace SpanCoder.Extensions.HtmlPreview
 
         internal static async Task Main(string[] args)
         {
-            SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
-
             int port = 0;
             for (int i = 0; i < args.Length; i++)
             {
@@ -29,6 +27,11 @@ namespace SpanCoder.Extensions.HtmlPreview
             {
                 SpanCoderDiagnostics.LogInformation("Usage: plugin --port <port>");
                 return;
+            }
+
+            if (ReferenceEquals(SpanCoderDiagnostics.Logger, NullGlacierLogger.Instance))
+            {
+                SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
             }
 
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;

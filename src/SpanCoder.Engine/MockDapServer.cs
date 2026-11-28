@@ -68,8 +68,9 @@ namespace SpanCoder.Engine
                     }
                 }
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is IOException or JsonException or ObjectDisposedException)
             {
+                System.Diagnostics.Debug.WriteLine($"[MockDapServer] Loop terminated: {ex.Message}");
             }
         }
 
@@ -165,7 +166,10 @@ namespace SpanCoder.Engine
                             threadList.Append($"{{\"id\":{t.Id},\"name\":\"Thread {t.Id}\"}}");
                         }
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[MockDapServer] Thread enumeration unavailable: {ex.Message}");
+                    }
                     if (firstT)
                     {
                         threadList.Append("{\"id\":1,\"name\":\"Main Thread\"}");
@@ -298,7 +302,10 @@ namespace SpanCoder.Engine
                     stdout.Write(jsonBytes, 0, jsonBytes.Length);
                     stdout.Flush();
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[MockDapServer] Write error: {ex.Message}");
+                }
             }
         }
     }

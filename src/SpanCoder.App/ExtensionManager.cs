@@ -19,7 +19,7 @@ namespace SpanCoder.App
         private TcpListener? _listener;
         private readonly ConcurrentDictionary<string, (TcpClient Client, NetworkStream Stream, object WriteLock)> _activeExtensions = new();
         private readonly ConcurrentDictionary<string, string> _pendingTokens = new();
-        private readonly List<Process> _extensionProcesses = new();
+        private readonly ConcurrentDictionary<string, Process> _extensionProcesses = new(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cts = new();
         private readonly string _pluginsDirectory;
         private readonly ConcurrentDictionary<(string ExtensionId, int DocumentId), TaskCompletionSource<string>> _pendingFormatRequests = new();
@@ -120,10 +120,19 @@ namespace SpanCoder.App
             var proc = Process.Start(psi);
             if (proc != null)
             {
-                lock (_extensionProcesses)
+                if (_extensionProcesses.TryRemove(extensionId, out var oldProc))
                 {
-                    _extensionProcesses.Add(proc);
+                    try
+                    {
+                        if (!oldProc.HasExited) oldProc.Kill();
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[ExtensionManager] Previous process cleanup for '{extensionId}': {ex.Message}");
+                    }
+                    oldProc.Dispose();
                 }
+                _extensionProcesses[extensionId] = proc;
             }
         }
 
@@ -163,34 +172,30 @@ namespace SpanCoder.App
                 {
                     ext.Client.Close();
                 }
-                catch {}
-                
+                catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[ExtensionManager] Close during uninstall for '{extensionId}': {ex.Message}");
+                }
+
                 ExtensionUnregistered?.Invoke(extensionId);
             }
 
-            lock (_extensionProcesses)
+            if (_extensionProcesses.TryRemove(extensionId, out var proc))
             {
-                for (int i = _extensionProcesses.Count - 1; i >= 0; i--)
+                try
                 {
-                    var proc = _extensionProcesses[i];
-                    try
+                    if (!proc.HasExited)
                     {
-                        if (proc.HasExited)
-                        {
-                            _extensionProcesses.RemoveAt(i);
-                            continue;
-                        }
-
-                        string args = proc.StartInfo.Arguments;
-                        string file = proc.StartInfo.FileName;
-                        
-                        if (args.Contains(extensionId) || file.Contains(extensionId))
-                        {
-                            proc.Kill();
-                            _extensionProcesses.RemoveAt(i);
-                        }
+                        proc.Kill();
                     }
-                    catch {}
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[ExtensionManager] Kill during uninstall for '{extensionId}': {ex.Message}");
+                }
+                finally
+                {
+                    proc.Dispose();
                 }
             }
         }
@@ -628,9 +633,9 @@ namespace SpanCoder.App
             _cts.Cancel();
             _listener?.Stop();
 
-            lock (_extensionProcesses)
+            foreach (var kvp in _extensionProcesses)
             {
-                foreach (var proc in _extensionProcesses)
+                if (_extensionProcesses.TryRemove(kvp.Key, out var proc))
                 {
                     try
                     {
@@ -639,10 +644,12 @@ namespace SpanCoder.App
                             proc.Kill();
                         }
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[ExtensionManager] Dispose kill for '{kvp.Key}': {ex.Message}");
+                    }
                     proc.Dispose();
                 }
-                _extensionProcesses.Clear();
             }
 
             foreach (var ext in _activeExtensions.Values)
@@ -651,7 +658,10 @@ namespace SpanCoder.App
                 {
                     ext.Client.Close();
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[ExtensionManager] Dispose socket close: {ex.Message}");
+                }
             }
             _activeExtensions.Clear();
         }

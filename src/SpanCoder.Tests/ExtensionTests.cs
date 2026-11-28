@@ -415,7 +415,7 @@ namespace SpanCoder.Tests
                 // 1. Verify status bar item updates over TCP
                 byte[] statusBuffer = new byte[1024];
                 int statusLen = BinaryMessageSerializer.WriteUpdateExtensionStatusBarItem(
-                    statusBuffer, "languages-status", "Py: Running...", "Running python", "languages.runPython");
+                    statusBuffer, "languages-status", "Cargo: Building...", "Running cargo build", "languages.cargoBuild");
                 
                 await stream.WriteAsync(statusBuffer, 0, statusLen);
                 await stream.FlushAsync();
@@ -428,9 +428,9 @@ namespace SpanCoder.Tests
                 }
 
                 Assert.Equal("languages-status", updatedItemId);
-                Assert.Equal("Py: Running...", updatedText);
-                Assert.Equal("Running python", updatedTooltip);
-                Assert.Equal("languages.runPython", updatedCommandId);
+                Assert.Equal("Cargo: Building...", updatedText);
+                Assert.Equal("Running cargo build", updatedTooltip);
+                Assert.Equal("languages.cargoBuild", updatedCommandId);
 
                 // 2. Verify settings sync: Host setting change -> TCP message sent to extension
                 // Start a task to read from TCP stream

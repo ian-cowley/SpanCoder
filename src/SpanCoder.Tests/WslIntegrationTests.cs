@@ -152,10 +152,11 @@ namespace SpanCoder.Tests
 
             // 3. Find a free port and start the Engine daemon in WSL
             int port = GetFreePort();
+            string ipcToken = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
             var enginePsi = new ProcessStartInfo
             {
                 FileName = "wsl.exe",
-                Arguments = $"{wslPublishDir}/SpanCoder.Engine --listen --port {port}",
+                Arguments = $"{wslPublishDir}/SpanCoder.Engine --listen --port {port} --token {ipcToken}",
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
@@ -168,7 +169,7 @@ namespace SpanCoder.Tests
 
             // Connect from host Windows client to WSL engine via localhost port forwarding
             string mappingSpec = $"{workspaceDir}={wslWorkspaceDir}";
-            using var connection = new IpcEngineConnection("127.0.0.1", port, mappingSpec);
+            using var connection = new IpcEngineConnection("127.0.0.1", port, mappingSpec, ipcToken);
             
             try
             {
@@ -253,14 +254,20 @@ namespace SpanCoder.Tests
                     RunWslCommand($"rm -rf {wslPublishDir}");
                     RunWslCommand($"rm -rf {wslWorkspaceDir}");
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[WslIntegrationTests] WSL cleanup warning: {ex.Message}");
+                }
 
                 // Cleanup Windows temp directory
                 try
                 {
                     Directory.Delete(tempDir, true);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[WslIntegrationTests] Temp dir cleanup warning: {ex.Message}");
+                }
             }
         }
     }

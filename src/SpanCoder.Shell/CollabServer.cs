@@ -8,7 +8,6 @@ using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using SpanCoder.Contracts;
@@ -17,19 +16,27 @@ namespace SpanCoder.Shell
 {
     public class CollabServer
     {
+        private const int MaxHandshakeBytes = 8192;
+        private const int MaxWebSocketMessageBytes = 4 * 1024 * 1024;
         private readonly TcpListener _listener;
         private readonly ConcurrentDictionary<string, WebSocket> _clients = new();
         private readonly CancellationTokenSource _cts = new();
         private readonly CrdtDocument _crdtDoc;
         private readonly int _port;
+        private readonly byte[] _authTokenHash;
         private bool _isRunning;
 
         public CrdtDocument Document => _crdtDoc;
+        public string AuthToken { get; }
 
-        public CollabServer(int port)
+        public CollabServer(int port, string? authToken = null, IPAddress? bindAddress = null)
         {
             _port = port;
-            _listener = new TcpListener(IPAddress.Any, port);
+            AuthToken = string.IsNullOrWhiteSpace(authToken)
+                ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32))
+                : authToken;
+            _authTokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(AuthToken));
+            _listener = new TcpListener(bindAddress ?? IPAddress.Loopback, port);
             _crdtDoc = new CrdtDocument("host_" + Guid.NewGuid().ToString("N").Substring(0, 6));
         }
 
@@ -50,9 +57,13 @@ namespace SpanCoder.Shell
             {
                 try
                 {
-                    client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", CancellationToken.None).Wait();
+                    using var stopCloseCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", stopCloseCts.Token).Wait(1000);
                 }
-                catch { }
+                catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException or AggregateException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[CollabServer] Client close during shutdown: {ex.Message}");
+                }
             }
             _clients.Clear();
             SpanCoderDiagnostics.LogInformation("[CollabServer] Stopped.");
@@ -67,40 +78,111 @@ namespace SpanCoder.Shell
                     var client = await _listener.AcceptTcpClientAsync(_cts.Token);
                     _ = Task.Run(() => HandleTcpClient(client));
                 }
-                catch
+                catch (OperationCanceledException)
                 {
                     break;
                 }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException ex) when (!_isRunning)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[CollabServer] Listener stopped: {ex.Message}");
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[CollabServer] Accept loop error: {ex.Message}", ex);
+                    break;
+                }
             }
+        }
+
+        private bool ValidateToken(string? providedToken)
+        {
+            if (string.IsNullOrEmpty(providedToken))
+                return false;
+
+            byte[] providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(providedToken));
+            return CryptographicOperations.FixedTimeEquals(providedHash, _authTokenHash);
         }
 
         private async Task HandleTcpClient(TcpClient client)
         {
             string clientId = Guid.NewGuid().ToString("N").Substring(0, 8);
             using var stream = client.GetStream();
+            bool upgraded = false;
 
             try
             {
-                // 1. Perform WebSocket Handshake
-                byte[] buffer = new byte[8192];
-                int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, _cts.Token);
-                string headers = Encoding.UTF8.GetString(buffer, 0, bytesRead);
+                // 1. Read HTTP Upgrade headers completely (multi-read loop up to 8192 bytes, 5s timeout)
+                byte[] buffer = new byte[MaxHandshakeBytes];
+                int totalRead = 0;
+                int headerEndIndex = -1;
 
-                if (!headers.Contains("Upgrade: websocket"))
+                using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+                {
+                    handshakeCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    while (totalRead < buffer.Length)
+                    {
+                        int read = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), handshakeCts.Token);
+                        if (read <= 0)
+                            break;
+
+                        totalRead += read;
+                        headerEndIndex = buffer.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8);
+                        if (headerEndIndex >= 0)
+                            break;
+                    }
+                }
+
+                if (headerEndIndex < 0)
                 {
                     client.Close();
                     return;
                 }
 
-                var match = Regex.Match(headers, "Sec-WebSocket-Key: (.*)");
-                if (!match.Success)
+                string rawHeaders = Encoding.UTF8.GetString(buffer, 0, headerEndIndex);
+                var headerDict = ParseHttpHeaders(rawHeaders);
+
+                if (!headerDict.TryGetValue("Upgrade", out string? upgradeVal) ||
+                    !upgradeVal.Equals("websocket", StringComparison.OrdinalIgnoreCase))
                 {
                     client.Close();
                     return;
                 }
 
-                string key = match.Groups[1].Value.Trim();
-                string acceptKey = Convert.ToBase64String(SHA1.HashData(Encoding.UTF8.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+                if (!headerDict.TryGetValue("Sec-WebSocket-Key", out string? wsKey) ||
+                    string.IsNullOrWhiteSpace(wsKey))
+                {
+                    client.Close();
+                    return;
+                }
+
+                // Extract Bearer or X-SpanCoder-Token credential
+                string? token = null;
+                if (headerDict.TryGetValue("Authorization", out string? authHeader) &&
+                    authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    token = authHeader.Substring("Bearer ".Length).Trim();
+                }
+                else if (headerDict.TryGetValue("X-SpanCoder-Token", out string? customToken))
+                {
+                    token = customToken.Trim();
+                }
+
+                if (!ValidateToken(token))
+                {
+                    byte[] unauthorizedBytes = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+                    await stream.WriteAsync(unauthorizedBytes, _cts.Token);
+                    await stream.FlushAsync(_cts.Token);
+                    SpanCoderDiagnostics.LogWarning($"[CollabServer] Rejected unauthorized WebSocket connection '{clientId}'.");
+                    client.Close();
+                    return;
+                }
+
+                string acceptKey = Convert.ToBase64String(SHA1.HashData(Encoding.UTF8.GetBytes(wsKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
 
                 string response = "HTTP/1.1 101 Switching Protocols\r\n" +
                                   "Upgrade: websocket\r\n" +
@@ -108,11 +190,13 @@ namespace SpanCoder.Shell
                                   "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
 
                 byte[] responseBytes = Encoding.UTF8.GetBytes(response);
-                await stream.WriteAsync(responseBytes, 0, responseBytes.Length, _cts.Token);
+                await stream.WriteAsync(responseBytes, _cts.Token);
+                await stream.FlushAsync(_cts.Token);
 
                 // 2. Upgrade stream to WebSocket
                 using WebSocket webSocket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(30));
                 _clients[clientId] = webSocket;
+                upgraded = true;
 
                 SpanCoderDiagnostics.LogInformation($"[CollabServer] Client '{clientId}' connected.");
 
@@ -129,26 +213,59 @@ namespace SpanCoder.Shell
                 byte[] syncBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(syncPayload, CollabJsonContext.Default.CollabPayload));
                 await webSocket.SendAsync(new ArraySegment<byte>(syncBytes), WebSocketMessageType.Text, true, _cts.Token);
 
-                // 4. Run incoming message loop for this client
+                // 4. Run incoming message loop for this client with multi-frame reassembly
                 byte[] receiveBuffer = new byte[65536];
+                using var messageBuffer = new MemoryStream();
                 while (webSocket.State == WebSocketState.Open && !_cts.Token.IsCancellationRequested)
                 {
                     var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), _cts.Token);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
+                        if (webSocket.State == WebSocketState.CloseReceived)
+                        {
+                            using var ackCloseCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            ackCloseCts.CancelAfter(TimeSpan.FromSeconds(2));
+                            await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", ackCloseCts.Token);
+                        }
                         break;
                     }
 
                     if (result.MessageType == WebSocketMessageType.Text)
                     {
-                        string messageStr = Encoding.UTF8.GetString(receiveBuffer, 0, result.Count);
-                        var payload = JsonSerializer.Deserialize(messageStr, CollabJsonContext.Default.CollabPayload);
-                        if (payload != null)
+                        if (messageBuffer.Length + result.Count > MaxWebSocketMessageBytes)
                         {
-                            await ProcessClientMessage(clientId, payload);
+                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Client '{clientId}' exceeded max message size ({MaxWebSocketMessageBytes} bytes). Closing.");
+                            using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            closeCts.CancelAfter(TimeSpan.FromSeconds(2));
+                            try
+                            {
+                                await webSocket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", closeCts.Token);
+                            }
+                            catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+                            {
+                                SpanCoderDiagnostics.LogDebug($"[CollabServer] Bounded CloseAsync completed/timed out for '{clientId}': {ex.Message}");
+                            }
+                            break;
+                        }
+
+                        messageBuffer.Write(receiveBuffer, 0, result.Count);
+                        if (result.EndOfMessage)
+                        {
+                            ReadOnlySpan<byte> payloadSpan = messageBuffer.GetBuffer().AsSpan(0, (int)messageBuffer.Length);
+                            var payload = JsonSerializer.Deserialize(payloadSpan, CollabJsonContext.Default.CollabPayload);
+                            messageBuffer.SetLength(0);
+
+                            if (payload != null)
+                            {
+                                await ProcessClientMessage(clientId, payload);
+                            }
                         }
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[CollabServer] Client '{clientId}' connection canceled.");
             }
             catch (Exception ex)
             {
@@ -159,22 +276,41 @@ namespace SpanCoder.Shell
                 _clients.TryRemove(clientId, out _);
                 client.Close();
                 SpanCoderDiagnostics.LogInformation($"[CollabServer] Client '{clientId}' disconnected.");
-                
-                // Broadcast cursor removal
-                var removeCursor = new CollabCursorMessage
+
+                if (upgraded)
                 {
-                    ClientId = clientId,
-                    Username = "",
-                    Line = -1,
-                    Character = -1
-                };
-                var payload = new CollabPayload
-                {
-                    Type = CollabMessageTypes.Cursor,
-                    Data = JsonSerializer.Serialize(removeCursor, CollabJsonContext.Default.CollabCursorMessage)
-                };
-                await BroadcastAsync(clientId, payload);
+                    var removeCursor = new CollabCursorMessage
+                    {
+                        ClientId = clientId,
+                        Username = "",
+                        Line = -1,
+                        Character = -1
+                    };
+                    var payload = new CollabPayload
+                    {
+                        Type = CollabMessageTypes.Cursor,
+                        Data = JsonSerializer.Serialize(removeCursor, CollabJsonContext.Default.CollabCursorMessage)
+                    };
+                    await BroadcastAsync(clientId, payload);
+                }
             }
+        }
+
+        private static Dictionary<string, string> ParseHttpHeaders(string rawHeaders)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string[] lines = rawHeaders.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int colon = lines[i].IndexOf(':');
+                if (colon > 0)
+                {
+                    string key = lines[i].Substring(0, colon).Trim();
+                    string value = lines[i].Substring(colon + 1).Trim();
+                    dict[key] = value;
+                }
+            }
+            return dict;
         }
 
         private async Task ProcessClientMessage(string senderId, CollabPayload payload)
@@ -227,9 +363,13 @@ namespace SpanCoder.Shell
                 {
                     try
                     {
-                        await kvp.Value.SendAsync(segment, WebSocketMessageType.Text, true, CancellationToken.None);
+                        await kvp.Value.SendAsync(segment, WebSocketMessageType.Text, true, _cts.Token);
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                        SpanCoderDiagnostics.LogWarning($"[CollabServer] Removing dead client '{kvp.Key}' after send failure: {ex.Message}");
+                        _clients.TryRemove(kvp.Key, out _);
+                    }
                 }
             }
         }

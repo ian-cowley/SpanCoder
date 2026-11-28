@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace SpanCoder.Contracts
@@ -51,6 +52,7 @@ namespace SpanCoder.Contracts
         public const byte FormatDocumentResponse = 44;
         public const byte ExecuteExtensionCommandWithContext = 45;
         public const byte AiToolApproval = 46;
+        public const byte AuthHandshake = 47;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -151,6 +153,104 @@ namespace SpanCoder.Contracts
             return true;
         }
 
+        private static int ValidateFrame(ReadOnlySpan<byte> messageBuffer, out MessageHeader header)
+        {
+            if (messageBuffer.Length < HeaderSize)
+                throw new InvalidDataException($"Message buffer too small for header ({messageBuffer.Length} < {HeaderSize}).");
+
+            header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            if (header.Length < HeaderSize || header.Length > messageBuffer.Length)
+                throw new InvalidDataException($"Invalid frame length {header.Length} for buffer of {messageBuffer.Length} bytes.");
+
+            return header.Length;
+        }
+
+        private static int ReadInt32Checked(ReadOnlySpan<byte> buffer, scoped ref int offset, int frameEnd)
+        {
+            if (offset < 0 || frameEnd - offset < sizeof(int))
+                throw new InvalidDataException($"Truncated Int32 field at offset {offset} (frame end {frameEnd}).");
+
+            int value = MemoryMarshal.Read<int>(buffer.Slice(offset, sizeof(int)));
+            offset += sizeof(int);
+            return value;
+        }
+
+        private static byte ReadByteChecked(ReadOnlySpan<byte> buffer, scoped ref int offset, int frameEnd)
+        {
+            if (offset < 0 || frameEnd - offset < sizeof(byte))
+                throw new InvalidDataException($"Truncated Byte field at offset {offset} (frame end {frameEnd}).");
+
+            byte value = buffer[offset];
+            offset += sizeof(byte);
+            return value;
+        }
+
+        private static ReadOnlySpan<char> ReadCharSliceChecked(ReadOnlySpan<byte> buffer, scoped ref int offset, int charCount, int frameEnd)
+        {
+            if (charCount < 0)
+                throw new InvalidDataException($"Negative char length {charCount} at offset {offset}.");
+
+            long byteCount = (long)charCount * sizeof(char);
+            if (offset < 0 || byteCount > frameEnd - offset)
+                throw new InvalidDataException($"Truncated char payload of {charCount} chars ({byteCount} bytes) at offset {offset} (frame end {frameEnd}).");
+
+            if (charCount == 0)
+                return ReadOnlySpan<char>.Empty;
+
+            int bytesInt = (int)byteCount;
+            ReadOnlySpan<byte> slice = buffer.Slice(offset, bytesInt);
+            offset += bytesInt;
+            return MemoryMarshal.Cast<byte, char>(slice);
+        }
+
+        private static ReadOnlySpan<byte> ReadByteSliceChecked(ReadOnlySpan<byte> buffer, scoped ref int offset, int byteCount, int frameEnd)
+        {
+            if (byteCount < 0 || offset < 0 || byteCount > frameEnd - offset)
+                throw new InvalidDataException($"Invalid byte payload length {byteCount} at offset {offset} (frame end {frameEnd}).");
+
+            if (byteCount == 0)
+                return ReadOnlySpan<byte>.Empty;
+
+            ReadOnlySpan<byte> slice = buffer.Slice(offset, byteCount);
+            offset += byteCount;
+            return slice;
+        }
+
+        private static void ValidateItemCount(int count, int minItemBytes, int offset, int frameEnd)
+        {
+            if (count < 0)
+                throw new InvalidDataException($"Negative item count {count} at offset {offset}.");
+
+            long minTotalBytes = (long)count * minItemBytes;
+            if (minTotalBytes > frameEnd - offset)
+                throw new InvalidDataException($"Item count {count} exceeds remaining frame bytes {frameEnd - offset}.");
+        }
+
+        public static int WriteAuthHandshake(Span<byte> buffer, ReadOnlySpan<char> token)
+        {
+            int tokenBytesCount = token.Length * sizeof(char);
+            int totalLength = HeaderSize + sizeof(int) + tokenBytesCount;
+            if (buffer.Length < totalLength)
+                throw new ArgumentException("Buffer too small", nameof(buffer));
+
+            WriteHeader(buffer, MessageTypes.AuthHandshake, totalLength, 0, 0);
+            int tokenLen = token.Length;
+            MemoryMarshal.Write(buffer.Slice(HeaderSize, sizeof(int)), in tokenLen);
+            if (tokenLen > 0)
+            {
+                MemoryMarshal.AsBytes(token).CopyTo(buffer.Slice(HeaderSize + sizeof(int)));
+            }
+            return totalLength;
+        }
+
+        public static string ParseAuthHandshake(ReadOnlySpan<byte> messageBuffer)
+        {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
+            int readOffset = HeaderSize;
+            int tokenLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, tokenLen, frameEnd));
+        }
+
         public static int WriteInsertText(Span<byte> buffer, int documentId, int offset, ReadOnlySpan<char> text)
         {
             int textBytesCount = text.Length * sizeof(char);
@@ -172,13 +272,13 @@ namespace SpanCoder.Contracts
 
         public static ReadOnlySpan<char> ParseInsertText(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
-            int textLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> textBytes = messageBuffer.Slice(HeaderSize + sizeof(int), textLen * sizeof(char));
-            return MemoryMarshal.Cast<byte, char>(textBytes);
+            int readOffset = HeaderSize;
+            int textLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return ReadCharSliceChecked(messageBuffer, ref readOffset, textLen, frameEnd);
         }
 
         public static int WriteDeleteText(Span<byte> buffer, int documentId, int offset, int length)
@@ -196,11 +296,12 @@ namespace SpanCoder.Contracts
 
         public static int ParseDeleteText(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
-            return MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
+            int readOffset = HeaderSize;
+            return ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
         }
 
         public static int WriteLoadFile(Span<byte> buffer, ReadOnlySpan<char> filePath)
@@ -224,9 +325,10 @@ namespace SpanCoder.Contracts
 
         public static ReadOnlySpan<char> ParseLoadFile(ReadOnlySpan<byte> messageBuffer)
         {
-            int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> pathBytes = messageBuffer.Slice(HeaderSize + sizeof(int), pathLen * sizeof(char));
-            return MemoryMarshal.Cast<byte, char>(pathBytes);
+            int frameEnd = ValidateFrame(messageBuffer, out _);
+            int readOffset = HeaderSize;
+            int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd);
         }
 
         public static int WriteDocumentChanged(Span<byte> buffer, int documentId, int offset, int addedLength, int deletedLength, ReadOnlySpan<char> insertedText)
@@ -252,20 +354,17 @@ namespace SpanCoder.Contracts
 
         public static ReadOnlySpan<char> ParseDocumentChanged(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset, out int addedLength, out int deletedLength)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
-            addedLength = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            deletedLength = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize + sizeof(int), sizeof(int)));
+            int readOffset = HeaderSize;
+            addedLength = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            deletedLength = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            if (addedLength < 0 || deletedLength < 0)
+                throw new InvalidDataException($"Negative DocumentChanged lengths: added={addedLength}, deleted={deletedLength}.");
 
-            if (addedLength > 0)
-            {
-                ReadOnlySpan<byte> textBytes = messageBuffer.Slice(HeaderSize + sizeof(int) + sizeof(int), addedLength * sizeof(char));
-                return MemoryMarshal.Cast<byte, char>(textBytes);
-            }
-
-            return ReadOnlySpan<char>.Empty;
+            return ReadCharSliceChecked(messageBuffer, ref readOffset, addedLength, frameEnd);
         }
 
         public static int WriteCommandRequest(Span<byte> buffer, ReadOnlySpan<char> commandId)
@@ -289,9 +388,10 @@ namespace SpanCoder.Contracts
 
         public static ReadOnlySpan<char> ParseCommandRequest(ReadOnlySpan<byte> messageBuffer)
         {
-            int cmdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> cmdBytes = messageBuffer.Slice(HeaderSize + sizeof(int), cmdLen * sizeof(char));
-            return MemoryMarshal.Cast<byte, char>(cmdBytes);
+            int frameEnd = ValidateFrame(messageBuffer, out _);
+            int readOffset = HeaderSize;
+            int cmdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return ReadCharSliceChecked(messageBuffer, ref readOffset, cmdLen, frameEnd);
         }
 
         public static int WriteDiagnosticsReport(Span<byte> buffer, int documentId, ReadOnlySpan<DiagnosticItem> items)
@@ -344,35 +444,21 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<DiagnosticItem> ParseDiagnosticsReport(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int) * 3 + sizeof(byte), readOffset, frameEnd);
 
             var items = new System.Collections.Generic.List<DiagnosticItem>(count);
             for (int i = 0; i < count; i++)
             {
-                int start = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                int end = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                byte severity = messageBuffer[readOffset];
-                readOffset += sizeof(byte);
-
-                int msgLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string message = "";
-                if (msgLen > 0)
-                {
-                    ReadOnlySpan<byte> msgBytes = messageBuffer.Slice(readOffset, msgLen * sizeof(char));
-                    message = new string(MemoryMarshal.Cast<byte, char>(msgBytes));
-                    readOffset += msgLen * sizeof(char);
-                }
+                int start = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                int end = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                byte severity = ReadByteChecked(messageBuffer, ref readOffset, frameEnd);
+                int msgLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string message = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, msgLen, frameEnd));
 
                 items.Add(new DiagnosticItem
                 {
@@ -445,38 +531,22 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<AutocompleteItem> ParseAutocompleteResponse(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int) * 2, readOffset, frameEnd);
 
             var items = new System.Collections.Generic.List<AutocompleteItem>(count);
             for (int i = 0; i < count; i++)
             {
-                int labelLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int labelLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string label = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, labelLen, frameEnd));
 
-                string label = "";
-                if (labelLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, labelLen * sizeof(char));
-                    label = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += labelLen * sizeof(char);
-                }
-
-                int detailLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string detail = "";
-                if (detailLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, detailLen * sizeof(char));
-                    detail = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += detailLen * sizeof(char);
-                }
+                int detailLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string detail = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, detailLen, frameEnd));
 
                 items.Add(new AutocompleteItem { Label = label, Detail = detail });
             }
@@ -525,27 +595,16 @@ namespace SpanCoder.Contracts
 
         public static string ParseHoverResponse(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset, out int startOffset, out int endOffset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
             int readOffset = HeaderSize;
-            startOffset = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            startOffset = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            endOffset = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            int textLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
-            endOffset = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            int textLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            if (textLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, textLen * sizeof(char));
-                return new string(MemoryMarshal.Cast<byte, char>(bytes));
-            }
-
-            return "";
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, textLen, frameEnd));
         }
 
         public static int WriteRegisterExtension(Span<byte> buffer, ReadOnlySpan<char> token, ReadOnlySpan<byte> manifestJsonBytes)
@@ -579,23 +638,14 @@ namespace SpanCoder.Contracts
 
         public static ReadOnlySpan<byte> ParseRegisterExtension(ReadOnlySpan<byte> messageBuffer, out string token)
         {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
             int readOffset = HeaderSize;
 
-            int tokenLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int tokenLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            token = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, tokenLen, frameEnd));
 
-            token = "";
-            if (tokenLen > 0)
-            {
-                ReadOnlySpan<byte> tokenBytes = messageBuffer.Slice(readOffset, tokenLen * sizeof(char));
-                token = new string(MemoryMarshal.Cast<byte, char>(tokenBytes));
-                readOffset += tokenLen * sizeof(char);
-            }
-
-            int jsonLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            return messageBuffer.Slice(readOffset, jsonLen);
+            int jsonLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return ReadByteSliceChecked(messageBuffer, ref readOffset, jsonLen, frameEnd);
         }
 
         public static int WriteExecuteExtensionCommand(Span<byte> buffer, ReadOnlySpan<char> commandId)
@@ -615,9 +665,10 @@ namespace SpanCoder.Contracts
 
         public static string ParseExecuteExtensionCommand(ReadOnlySpan<byte> messageBuffer)
         {
-            int len = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> bytes = messageBuffer.Slice(HeaderSize + sizeof(int), len * sizeof(char));
-            return new string(MemoryMarshal.Cast<byte, char>(bytes));
+            int frameEnd = ValidateFrame(messageBuffer, out _);
+            int readOffset = HeaderSize;
+            int len = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, len, frameEnd));
         }
 
         public static int WriteUpdateExtensionPanel(Span<byte> buffer, ReadOnlySpan<char> panelId, ReadOnlySpan<char> content)
@@ -651,20 +702,14 @@ namespace SpanCoder.Contracts
 
         public static void ParseUpdateExtensionPanel(ReadOnlySpan<byte> messageBuffer, out string panelId, out string content)
         {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
             int readOffset = HeaderSize;
 
-            int panelIdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int panelIdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            panelId = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, panelIdLen, frameEnd));
 
-            ReadOnlySpan<byte> panelIdBytes = messageBuffer.Slice(readOffset, panelIdLen * sizeof(char));
-            panelId = new string(MemoryMarshal.Cast<byte, char>(panelIdBytes));
-            readOffset += panelIdLen * sizeof(char);
-
-            int contentLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            ReadOnlySpan<byte> contentBytes = messageBuffer.Slice(readOffset, contentLen * sizeof(char));
-            content = new string(MemoryMarshal.Cast<byte, char>(contentBytes));
+            int contentLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            content = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, contentLen, frameEnd));
         }
 
         public static int WriteGotoDefinitionRequest(Span<byte> buffer, int documentId, int offset)
@@ -709,26 +754,16 @@ namespace SpanCoder.Contracts
 
         public static string ParseGotoDefinitionResponse(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset, out int line, out int character)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
             int readOffset = HeaderSize;
-            int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            string filePath = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd));
 
-            string filePath = "";
-            if (pathLen > 0)
-            {
-                ReadOnlySpan<byte> pathBytes = messageBuffer.Slice(readOffset, pathLen * sizeof(char));
-                filePath = new string(MemoryMarshal.Cast<byte, char>(pathBytes));
-                readOffset += pathLen * sizeof(char);
-            }
-
-            line = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            character = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
+            line = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            character = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
             return filePath;
         }
@@ -790,33 +825,21 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<ReferenceItem> ParseFindReferencesResponse(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int) * 3, readOffset, frameEnd);
 
             var items = new System.Collections.Generic.List<ReferenceItem>(count);
             for (int i = 0; i < count; i++)
             {
-                int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string path = "";
-                if (pathLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, pathLen * sizeof(char));
-                    path = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += pathLen * sizeof(char);
-                }
-
-                int line = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                int character = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string path = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd));
+                int line = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                int character = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
                 items.Add(new ReferenceItem { FilePath = path, Line = line, Character = character });
             }
@@ -850,13 +873,13 @@ namespace SpanCoder.Contracts
 
         public static string ParseRenameRequest(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
 
-            int nameLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> nameBytes = messageBuffer.Slice(HeaderSize + sizeof(int), nameLen * sizeof(char));
-            return new string(MemoryMarshal.Cast<byte, char>(nameBytes));
+            int readOffset = HeaderSize;
+            int nameLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, nameLen, frameEnd));
         }
 
         public static int WriteRenameResponse(Span<byte> buffer, int documentId, int offset, bool success)
@@ -872,10 +895,11 @@ namespace SpanCoder.Contracts
 
         public static bool ParseRenameResponse(ReadOnlySpan<byte> messageBuffer, out int documentId, out int offset)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
             offset = header.Offset;
-            return messageBuffer[HeaderSize] == 1;
+            int readOffset = HeaderSize;
+            return ReadByteChecked(messageBuffer, ref readOffset, frameEnd) == 1;
         }
 
         public static int WriteDocumentSymbolsRequest(Span<byte> buffer, int documentId)
@@ -949,43 +973,24 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<DocumentSymbolItem> ParseDocumentSymbolsResponse(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int) * 4, readOffset, frameEnd);
 
             var items = new System.Collections.Generic.List<DocumentSymbolItem>(count);
             for (int i = 0; i < count; i++)
             {
-                int nameLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int nameLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string name = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, nameLen, frameEnd));
 
-                string name = "";
-                if (nameLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, nameLen * sizeof(char));
-                    name = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += nameLen * sizeof(char);
-                }
+                int detailLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string detail = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, detailLen, frameEnd));
 
-                int detailLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string detail = "";
-                if (detailLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, detailLen * sizeof(char));
-                    detail = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += detailLen * sizeof(char);
-                }
-
-                int line = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                int character = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int line = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                int character = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
                 items.Add(new DocumentSymbolItem { Name = name, Detail = detail, Line = line, Character = character });
             }
@@ -1019,19 +1024,12 @@ namespace SpanCoder.Contracts
 
         public static string ParseDebugStartRequest(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            if (pathLen > 0)
-            {
-                ReadOnlySpan<byte> pathBytes = messageBuffer.Slice(readOffset, pathLen * sizeof(char));
-                return new string(MemoryMarshal.Cast<byte, char>(pathBytes));
-            }
-            return "";
+            int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd));
         }
 
         public static int WriteDebugSetBreakpointsRequest(Span<byte> buffer, int documentId, ReadOnlySpan<int> lines)
@@ -1061,18 +1059,17 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<int> ParseDebugSetBreakpointsRequest(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int), readOffset, frameEnd);
 
             var list = new System.Collections.Generic.List<int>(count);
             for (int i = 0; i < count; i++)
             {
-                int line = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int line = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
                 list.Add(line);
             }
             return list;
@@ -1110,25 +1107,15 @@ namespace SpanCoder.Contracts
 
         public static string ParseDebugStoppedEvent(ReadOnlySpan<byte> messageBuffer, out int documentId, out int line, out int character)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            line = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            line = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            character = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            int reasonLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
-            character = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            int reasonLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            if (reasonLen > 0)
-            {
-                ReadOnlySpan<byte> reasonBytes = messageBuffer.Slice(readOffset, reasonLen * sizeof(char));
-                return new string(MemoryMarshal.Cast<byte, char>(reasonBytes));
-            }
-            return "";
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, reasonLen, frameEnd));
         }
 
         public static int WriteDebugStateReport(Span<byte> buffer, int documentId, System.Collections.Generic.List<string> stackFrames, System.Collections.Generic.List<string> variables)
@@ -1195,46 +1182,30 @@ namespace SpanCoder.Contracts
 
         public static void ParseDebugStateReport(ReadOnlySpan<byte> messageBuffer, out int documentId, out System.Collections.Generic.List<string> stackFrames, out System.Collections.Generic.List<string> variables)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
 
-            int sfCount = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int sfCount = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(sfCount, sizeof(int), readOffset, frameEnd);
 
             stackFrames = new System.Collections.Generic.List<string>(sfCount);
             for (int i = 0; i < sfCount; i++)
             {
-                int sfLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string sf = "";
-                if (sfLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, sfLen * sizeof(char));
-                    sf = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += sfLen * sizeof(char);
-                }
+                int sfLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string sf = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, sfLen, frameEnd));
                 stackFrames.Add(sf);
             }
 
-            int varCount = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int varCount = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(varCount, sizeof(int), readOffset, frameEnd);
 
             variables = new System.Collections.Generic.List<string>(varCount);
             for (int i = 0; i < varCount; i++)
             {
-                int vLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                string v = "";
-                if (vLen > 0)
-                {
-                    ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, vLen * sizeof(char));
-                    v = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                    readOffset += vLen * sizeof(char);
-                }
+                int vLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                string v = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, vLen, frameEnd));
                 variables.Add(v);
             }
         }
@@ -1310,9 +1281,10 @@ namespace SpanCoder.Contracts
 
         public static string ParseStringPayload(ReadOnlySpan<byte> messageBuffer)
         {
-            int payloadLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            ReadOnlySpan<byte> payloadBytes = messageBuffer.Slice(HeaderSize + sizeof(int), payloadLen * sizeof(char));
-            return new string(MemoryMarshal.Cast<byte, char>(payloadBytes));
+            int frameEnd = ValidateFrame(messageBuffer, out _);
+            int readOffset = HeaderSize;
+            int payloadLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, payloadLen, frameEnd));
         }
 
         public static int WriteFoldingRangeRequest(Span<byte> buffer, int documentId)
@@ -1355,21 +1327,18 @@ namespace SpanCoder.Contracts
 
         public static System.Collections.Generic.List<FoldingRangeItem> ParseFoldingRangeResponse(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
-            int count = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int count = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            ValidateItemCount(count, sizeof(int) * 2, readOffset, frameEnd);
 
             var items = new System.Collections.Generic.List<FoldingRangeItem>(count);
             for (int i = 0; i < count; i++)
             {
-                int start = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
-
-                int end = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-                readOffset += sizeof(int);
+                int start = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+                int end = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
 
                 items.Add(new FoldingRangeItem { StartLine = start, EndLine = end });
             }
@@ -1437,31 +1406,20 @@ namespace SpanCoder.Contracts
 
         public static TextEdit[] ParseBatchEditRequest(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
-            int editsCount = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            var edits = new TextEdit[editsCount];
+            int currentOffset = HeaderSize;
+            int editsCount = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+            ValidateItemCount(editsCount, sizeof(int) * 3, currentOffset, frameEnd);
 
-            int currentOffset = HeaderSize + sizeof(int);
+            var edits = new TextEdit[editsCount];
             for (int i = 0; i < editsCount; i++)
             {
-                int offset = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                int delLen = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                int textLen = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                string text = "";
-                if (textLen > 0)
-                {
-                    ReadOnlySpan<byte> textBytes = messageBuffer.Slice(currentOffset, textLen * sizeof(char));
-                    text = new string(MemoryMarshal.Cast<byte, char>(textBytes));
-                    currentOffset += textLen * sizeof(char);
-                }
+                int offset = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                int delLen = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                int textLen = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                string text = new string(ReadCharSliceChecked(messageBuffer, ref currentOffset, textLen, frameEnd));
 
                 edits[i] = new TextEdit
                 {
@@ -1524,31 +1482,20 @@ namespace SpanCoder.Contracts
 
         public static TextEdit[] ParseBatchEditResponse(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
-            int editsCount = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            var edits = new TextEdit[editsCount];
+            int currentOffset = HeaderSize;
+            int editsCount = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+            ValidateItemCount(editsCount, sizeof(int) * 3, currentOffset, frameEnd);
 
-            int currentOffset = HeaderSize + sizeof(int);
+            var edits = new TextEdit[editsCount];
             for (int i = 0; i < editsCount; i++)
             {
-                int offset = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                int delLen = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                int textLen = MemoryMarshal.Read<int>(messageBuffer.Slice(currentOffset, sizeof(int)));
-                currentOffset += sizeof(int);
-
-                string text = "";
-                if (textLen > 0)
-                {
-                    ReadOnlySpan<byte> textBytes = messageBuffer.Slice(currentOffset, textLen * sizeof(char));
-                    text = new string(MemoryMarshal.Cast<byte, char>(textBytes));
-                    currentOffset += textLen * sizeof(char);
-                }
+                int offset = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                int delLen = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                int textLen = ReadInt32Checked(messageBuffer, ref currentOffset, frameEnd);
+                string text = new string(ReadCharSliceChecked(messageBuffer, ref currentOffset, textLen, frameEnd));
 
                 edits[i] = new TextEdit
                 {
@@ -1640,47 +1587,20 @@ namespace SpanCoder.Contracts
 
         public static void ParseUpdateExtensionStatusBarItem(ReadOnlySpan<byte> messageBuffer, out string itemId, out string text, out string tooltip, out string commandId)
         {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
             int readOffset = HeaderSize;
 
-            int itemIdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            itemId = "";
-            if (itemIdLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, itemIdLen * sizeof(char));
-                itemId = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += itemIdLen * sizeof(char);
-            }
+            int itemIdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            itemId = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, itemIdLen, frameEnd));
 
-            int textLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            text = "";
-            if (textLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, textLen * sizeof(char));
-                text = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += textLen * sizeof(char);
-            }
+            int textLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            text = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, textLen, frameEnd));
 
-            int tooltipLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            tooltip = "";
-            if (tooltipLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, tooltipLen * sizeof(char));
-                tooltip = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += tooltipLen * sizeof(char);
-            }
+            int tooltipLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            tooltip = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, tooltipLen, frameEnd));
 
-            int commandIdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            commandId = "";
-            if (commandIdLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, commandIdLen * sizeof(char));
-                commandId = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += commandIdLen * sizeof(char);
-            }
+            int commandIdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            commandId = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, commandIdLen, frameEnd));
         }
 
         public static int WriteExtensionSettingChanged(Span<byte> buffer, ReadOnlySpan<char> settingId, ReadOnlySpan<char> value)
@@ -1720,27 +1640,14 @@ namespace SpanCoder.Contracts
 
         public static void ParseExtensionSettingChanged(ReadOnlySpan<byte> messageBuffer, out string settingId, out string value)
         {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
             int readOffset = HeaderSize;
 
-            int settingIdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            settingId = "";
-            if (settingIdLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, settingIdLen * sizeof(char));
-                settingId = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += settingIdLen * sizeof(char);
-            }
+            int settingIdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            settingId = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, settingIdLen, frameEnd));
 
-            int valueLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            value = "";
-            if (valueLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, valueLen * sizeof(char));
-                value = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += valueLen * sizeof(char);
-            }
+            int valueLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            value = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, valueLen, frameEnd));
         }
 
         public static int WriteFormatDocumentRequest(Span<byte> buffer, int documentId, ReadOnlySpan<char> filePath, ReadOnlySpan<char> content)
@@ -1781,31 +1688,16 @@ namespace SpanCoder.Contracts
 
         public static void ParseFormatDocumentRequest(ReadOnlySpan<byte> messageBuffer, out int documentId, out string filePath, out string content)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
             int readOffset = HeaderSize;
 
-            int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
+            int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            filePath = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd));
 
-            filePath = "";
-            if (pathLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, pathLen * sizeof(char));
-                filePath = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += pathLen * sizeof(char);
-            }
-
-            int contentLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-
-            content = "";
-            if (contentLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, contentLen * sizeof(char));
-                content = new string(MemoryMarshal.Cast<byte, char>(bytes));
-            }
+            int contentLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            content = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, contentLen, frameEnd));
         }
 
         public static int WriteFormatDocumentResponse(Span<byte> buffer, int documentId, ReadOnlySpan<char> formattedContent)
@@ -1834,17 +1726,12 @@ namespace SpanCoder.Contracts
 
         public static string ParseFormatDocumentResponse(ReadOnlySpan<byte> messageBuffer, out int documentId)
         {
-            var header = MemoryMarshal.Read<MessageHeader>(messageBuffer.Slice(0, HeaderSize));
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
             documentId = header.DocumentId;
 
-            int contentLen = MemoryMarshal.Read<int>(messageBuffer.Slice(HeaderSize, sizeof(int)));
-            if (contentLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(HeaderSize + sizeof(int), contentLen * sizeof(char));
-                return new string(MemoryMarshal.Cast<byte, char>(bytes));
-            }
-
-            return "";
+            int readOffset = HeaderSize;
+            int contentLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return new string(ReadCharSliceChecked(messageBuffer, ref readOffset, contentLen, frameEnd));
         }
 
         public static int WriteExecuteExtensionCommandWithContext(Span<byte> buffer, ReadOnlySpan<char> commandId, ReadOnlySpan<char> activeFilePath, ReadOnlySpan<char> activeContent)
@@ -1894,36 +1781,17 @@ namespace SpanCoder.Contracts
 
         public static void ParseExecuteExtensionCommandWithContext(ReadOnlySpan<byte> messageBuffer, out string commandId, out string activeFilePath, out string activeContent)
         {
+            int frameEnd = ValidateFrame(messageBuffer, out _);
             int readOffset = HeaderSize;
 
-            int cmdLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            commandId = "";
-            if (cmdLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, cmdLen * sizeof(char));
-                commandId = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += cmdLen * sizeof(char);
-            }
+            int cmdLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            commandId = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, cmdLen, frameEnd));
 
-            int pathLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            activeFilePath = "";
-            if (pathLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, pathLen * sizeof(char));
-                activeFilePath = new string(MemoryMarshal.Cast<byte, char>(bytes));
-                readOffset += pathLen * sizeof(char);
-            }
+            int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            activeFilePath = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd));
 
-            int contentLen = MemoryMarshal.Read<int>(messageBuffer.Slice(readOffset, sizeof(int)));
-            readOffset += sizeof(int);
-            activeContent = "";
-            if (contentLen > 0)
-            {
-                ReadOnlySpan<byte> bytes = messageBuffer.Slice(readOffset, contentLen * sizeof(char));
-                activeContent = new string(MemoryMarshal.Cast<byte, char>(bytes));
-            }
+            int contentLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            activeContent = new string(ReadCharSliceChecked(messageBuffer, ref readOffset, contentLen, frameEnd));
         }
     }
 }

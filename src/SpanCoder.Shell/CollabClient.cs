@@ -35,9 +35,13 @@ namespace SpanCoder.Shell
             _clientId = "client_" + Guid.NewGuid().ToString("N").Substring(0, 6);
         }
 
-        public async Task ConnectAsync(string ipAddress, int port)
+        public async Task ConnectAsync(string ipAddress, int port, string? authToken = null)
         {
             var ws = new ClientWebSocket();
+            if (!string.IsNullOrWhiteSpace(authToken))
+            {
+                ws.Options.SetRequestHeader("Authorization", $"Bearer {authToken}");
+            }
             _crdtDoc = new CrdtDocument(_clientId);
             _cts = new CancellationTokenSource();
 
@@ -60,9 +64,12 @@ namespace SpanCoder.Shell
             {
                 try
                 {
-                    _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", CancellationToken.None).Wait();
+                    _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", CancellationToken.None).Wait(1000);
                 }
-                catch { }
+                catch (Exception ex) when (ex is WebSocketException or System.IO.IOException or ObjectDisposedException or OperationCanceledException or AggregateException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[CollabClient] Close during disconnect: {ex.Message}");
+                }
                 _webSocket.Dispose();
                 _webSocket = null;
             }

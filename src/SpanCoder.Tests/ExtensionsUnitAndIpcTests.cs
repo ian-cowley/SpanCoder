@@ -10,6 +10,7 @@ using Xunit;
 
 namespace SpanCoder.Tests
 {
+    [Collection("DiagnosticsTests")]
     public class ExtensionsUnitAndIpcTests
     {
         private static string FindPluginManifestPath(string projectFolderName)
@@ -145,14 +146,6 @@ namespace SpanCoder.Tests
         // -----------------------------------------------------------------
 
         [Fact]
-        public async Task Languages_RunPythonScriptAsync_EnforcesPureCSharpPolicy()
-        {
-            var (success, output) = await SpanCoder.Extensions.Languages.Program.RunPythonScriptAsync("script.py", "print('hi')");
-            Assert.False(success);
-            Assert.Contains("disabled", output, StringComparison.OrdinalIgnoreCase);
-        }
-
-        [Fact]
         public void Languages_FindCargoProjectDir_FindsNearestCargoTomlOrEmpty()
         {
             Assert.Equal("", SpanCoder.Extensions.Languages.Program.FindCargoProjectDir(""));
@@ -196,13 +189,14 @@ namespace SpanCoder.Tests
             Assert.Equal(9, root.GetProperty("languages").GetArrayLength());
             Assert.Equal(".py", root.GetProperty("languages")[0].GetProperty("extension").GetString());
             Assert.Equal("#", root.GetProperty("languages")[0].GetProperty("lineComment").GetString());
-            Assert.Equal(2, root.GetProperty("commands").GetArrayLength());
+            Assert.Equal(1, root.GetProperty("commands").GetArrayLength());
+            Assert.Equal("languages.cargoBuild", root.GetProperty("commands")[0].GetProperty("id").GetString());
             Assert.Equal(1, root.GetProperty("settings").GetArrayLength());
             Assert.Equal(1, root.GetProperty("statusBarItems").GetArrayLength());
         }
 
         [Fact]
-        public async Task Languages_TcpIpc_RegistersAndUpdatesStatusBarOnRunPython()
+        public async Task Languages_TcpIpc_RegistersAndUpdatesStatusBarOnCargoBuild()
         {
             string manifestPath = FindPluginManifestPath("SpanCoder.Extensions.Languages");
             using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -219,27 +213,26 @@ namespace SpanCoder.Tests
             Assert.True(BinaryMessageSerializer.TryParseHeader(regFrame, out var regHeader));
             Assert.Equal(MessageTypes.RegisterExtension, regHeader.Type);
 
-            string cmd = "languages.runPython";
+            string cmd = "languages.cargoBuild";
             byte[] cmdBuf = new byte[BinaryMessageSerializer.HeaderSize + 4 + cmd.Length * 2];
             int cmdLen = BinaryMessageSerializer.WriteExecuteExtensionCommand(cmdBuf, cmd);
             await stream.WriteAsync(cmdBuf.AsMemory(0, cmdLen), cts.Token);
             await stream.FlushAsync(cts.Token);
 
-            // Expect "Py: Running..." then "Py: Run Failed"
+            // Expect "Cargo: Building..." then completion status
             byte[] status1 = await ReadFrameAsync(stream, cts.Token);
             Assert.True(BinaryMessageSerializer.TryParseHeader(status1, out var h1));
             Assert.Equal(MessageTypes.UpdateExtensionStatusBarItem, h1.Type);
             BinaryMessageSerializer.ParseUpdateExtensionStatusBarItem(status1, out string id1, out string text1, out _, out _);
             Assert.Equal("languages-status", id1);
-            Assert.Equal("Py: Running...", text1);
+            Assert.Equal("Cargo: Building...", text1);
 
             byte[] status2 = await ReadFrameAsync(stream, cts.Token);
             Assert.True(BinaryMessageSerializer.TryParseHeader(status2, out var h2));
             Assert.Equal(MessageTypes.UpdateExtensionStatusBarItem, h2.Type);
-            BinaryMessageSerializer.ParseUpdateExtensionStatusBarItem(status2, out string id2, out string text2, out string tooltip2, out _);
+            BinaryMessageSerializer.ParseUpdateExtensionStatusBarItem(status2, out string id2, out string text2, out _, out _);
             Assert.Equal("languages-status", id2);
-            Assert.Equal("Py: Run Failed", text2);
-            Assert.Contains("disabled", tooltip2, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith("Cargo: ", text2);
 
             cts.Cancel();
             serverClient.Close();

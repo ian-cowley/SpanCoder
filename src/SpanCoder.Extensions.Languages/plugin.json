@@ -134,22 +134,12 @@
   ],
   "commands": [
     {
-      "id": "languages.runPython",
-      "displayName": "Run Python Script",
-      "category": "Languages"
-    },
-    {
       "id": "languages.cargoBuild",
       "displayName": "Cargo Build",
       "category": "Languages"
     }
   ],
   "toolbarItems": [
-    {
-      "commandId": "languages.runPython",
-      "displayName": "Run Py",
-      "orderPriority": 200
-    },
     {
       "commandId": "languages.cargoBuild",
       "displayName": "Cargo Build",
@@ -167,7 +157,7 @@
   "statusBarItems": [
     {
       "id": "languages-status",
-      "text": "Py/Cargo: Idle",
+      "text": "Cargo: Idle",
       "tooltip": "Languages extension is ready",
       "alignment": 1,
       "orderPriority": 200

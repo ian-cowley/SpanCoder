@@ -58,8 +58,9 @@ namespace SpanCoder.Engine
                     }
                 }
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is IOException or JsonException or ObjectDisposedException)
             {
+                System.Diagnostics.Debug.WriteLine($"[MockSiliconDapServer] Loop terminated: {ex.Message}");
             }
         }
 
@@ -251,7 +252,10 @@ namespace SpanCoder.Engine
                     stdout.Write(jsonBytes, 0, jsonBytes.Length);
                     stdout.Flush();
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[MockSiliconDapServer] Write error: {ex.Message}");
+                }
             }
         }
     }

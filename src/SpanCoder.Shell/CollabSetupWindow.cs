@@ -13,12 +13,13 @@ namespace SpanCoder.Shell
         public string Username { get; private set; } = "";
         public int Port { get; private set; } = 5080;
         public string HostIp { get; private set; } = "127.0.0.1";
+        public string AuthToken { get; private set; } = "";
 
         public CollabSetupWindow(bool isHost)
         {
             Title = isHost ? "Host Collaboration" : "Join Collaboration";
             Width = 400;
-            Height = 220;
+            Height = 290;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = Brushes.Transparent;
             TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
@@ -125,6 +126,25 @@ namespace SpanCoder.Shell
                 inputsStack.Children.Add(connectionInput);
             }
 
+            var tokenLabel = new TextBlock
+            {
+                Text = isHost ? "Auth Token (optional; auto-generated if blank):" : "Auth Token:",
+                Foreground = Brushes.Gray,
+                FontSize = 12
+            };
+            var tokenInput = new TextBox
+            {
+                Text = "",
+                PasswordChar = '•',
+                Background = new SolidColorBrush(Color.Parse("#161616")),
+                Foreground = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.Parse("#2D2D2D")),
+                Padding = new Thickness(8, 4),
+                FontSize = 13
+            };
+            inputsStack.Children.Add(tokenLabel);
+            inputsStack.Children.Add(tokenInput);
+
             mainGrid.Children.Add(inputsStack);
             Grid.SetRow(inputsStack, 1);
 
@@ -173,6 +193,7 @@ namespace SpanCoder.Shell
             btnSubmit.Click += (s, e) =>
             {
                 Username = usernameInput.Text ?? "Anonymous";
+                AuthToken = tokenInput.Text?.Trim() ?? "";
                 string connVal = connectionInput.Text ?? "";
                 if (isHost)
                 {
@@ -213,6 +234,7 @@ namespace SpanCoder.Shell
                 if (e.Key == Key.Enter)
                 {
                     Username = usernameInput.Text ?? "Anonymous";
+                    AuthToken = tokenInput.Text?.Trim() ?? "";
                     string connVal = connectionInput.Text ?? "";
                     if (isHost)
                     {

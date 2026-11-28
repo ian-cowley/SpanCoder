@@ -1,6 +1,8 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -239,11 +241,37 @@ namespace SpanCoder.Engine
             }
         }
 
+        private static (int Line, int Character) GetLspPosition(Document doc, int offset)
+        {
+            int clamped = Math.Clamp(offset, 0, doc.Length);
+            int line = doc.LineIndex.GetLineIndexFromOffset(clamped);
+            long lineStart = doc.GetLineStart(line);
+            return (line, (int)(clamped - lineStart));
+        }
+
+        private static void NotifyLspFullDocumentPooled(LspClient lspClient, Document doc)
+        {
+            char[] rented = ArrayPool<char>.Shared.Rent(Math.Max(1, doc.Length));
+            try
+            {
+                if (doc.Length > 0)
+                {
+                    doc.PieceTable.GetText(0, doc.Length, rented);
+                }
+                lspClient.NotifyDidChange(doc.FilePath, rented.AsSpan(0, doc.Length));
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
         private void HandleInsertText(ReadOnlySpan<byte> message)
         {
             var text = BinaryMessageSerializer.ParseInsertText(message, out int docId, out int offset);
             if (_documents.TryGetValue(docId, out var doc))
             {
+                var (startLine, startChar) = GetLspPosition(doc, offset);
                 doc.Insert(offset, text);
 
                 // Echo back change
@@ -251,10 +279,20 @@ namespace SpanCoder.Engine
                 BinaryMessageSerializer.WriteDocumentChanged(responseBuffer, docId, offset, text.Length, 0, text);
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client
-                char[] fullBuf = new char[doc.Length];
-                doc.PieceTable.GetText(0, doc.Length, fullBuf);
-                GetOrCreateLspClient(doc.FilePath).NotifyDidChange(doc.FilePath, new string(fullBuf));
+                // Notify LSP Client (incremental when supported)
+                var lspClient = GetOrCreateLspClient(doc.FilePath);
+                if (lspClient.SupportsIncrementalSync)
+                {
+                    var changes = new[]
+                    {
+                        new LspContentChange(startLine, startChar, startLine, startChar, text.ToString())
+                    };
+                    lspClient.NotifyDidChangeIncremental(doc.FilePath, changes);
+                }
+                else
+                {
+                    NotifyLspFullDocumentPooled(lspClient, doc);
+                }
             }
         }
 
@@ -263,6 +301,8 @@ namespace SpanCoder.Engine
             int length = BinaryMessageSerializer.ParseDeleteText(message, out int docId, out int offset);
             if (_documents.TryGetValue(docId, out var doc))
             {
+                var (startLine, startChar) = GetLspPosition(doc, offset);
+                var (endLine, endChar) = GetLspPosition(doc, offset + length);
                 doc.Delete(offset, length);
 
                 // Echo back change
@@ -270,10 +310,20 @@ namespace SpanCoder.Engine
                 BinaryMessageSerializer.WriteDocumentChanged(responseBuffer, docId, offset, 0, length, ReadOnlySpan<char>.Empty);
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client
-                char[] fullBuf = new char[doc.Length];
-                doc.PieceTable.GetText(0, doc.Length, fullBuf);
-                GetOrCreateLspClient(doc.FilePath).NotifyDidChange(doc.FilePath, new string(fullBuf));
+                // Notify LSP Client (incremental when supported)
+                var lspClient = GetOrCreateLspClient(doc.FilePath);
+                if (lspClient.SupportsIncrementalSync)
+                {
+                    var changes = new[]
+                    {
+                        new LspContentChange(startLine, startChar, endLine, endChar, "")
+                    };
+                    lspClient.NotifyDidChangeIncremental(doc.FilePath, changes);
+                }
+                else
+                {
+                    NotifyLspFullDocumentPooled(lspClient, doc);
+                }
             }
         }
 
@@ -286,8 +336,16 @@ namespace SpanCoder.Engine
                 LogHelper.Log($"[EngineHost] BatchEditRequest: doc beforeLength={doc.Length}");
                 // Sort edits in descending order of offset so they do not shift each other's offsets
                 var sortedEdits = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.OrderByDescending(edits, e => e.Offset));
-                foreach (var edit in sortedEdits)
+                var lspChanges = new LspContentChange[sortedEdits.Length];
+                for (int i = 0; i < sortedEdits.Length; i++)
                 {
+                    var edit = sortedEdits[i];
+                    var (startLine, startChar) = GetLspPosition(doc, edit.Offset);
+                    var (endLine, endChar) = edit.DeleteLength > 0
+                        ? GetLspPosition(doc, edit.Offset + edit.DeleteLength)
+                        : (startLine, startChar);
+                    lspChanges[i] = new LspContentChange(startLine, startChar, endLine, endChar, edit.Text ?? "");
+
                     LogHelper.Log($"[EngineHost] BatchEditRequest applying edit: offset={edit.Offset}, deleteLen={edit.DeleteLength}, text='{edit.Text}'");
                     if (edit.DeleteLength > 0)
                     {
@@ -315,29 +373,108 @@ namespace SpanCoder.Engine
                 LogHelper.Log($"[EngineHost] BatchEditRequest: sending BatchEditResponse ({responseBuffer.Length} bytes), doc afterLength={doc.Length}");
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client
-                char[] fullBuf = new char[doc.Length];
-                doc.PieceTable.GetText(0, doc.Length, fullBuf);
-                GetOrCreateLspClient(doc.FilePath).NotifyDidChange(doc.FilePath, new string(fullBuf));
+                // Notify LSP Client (incremental when supported)
+                var lspClient = GetOrCreateLspClient(doc.FilePath);
+                if (lspClient.SupportsIncrementalSync)
+                {
+                    lspClient.NotifyDidChangeIncremental(doc.FilePath, lspChanges);
+                }
+                else
+                {
+                    NotifyLspFullDocumentPooled(lspClient, doc);
+                }
             }
         }
 
-        private ReadOnlyMemory<char> ReadFileContent(string filePath)
+        internal static ReadOnlyMemory<char> ReadFileContent(string filePath)
         {
             if (!File.Exists(filePath))
                 return ReadOnlyMemory<char>.Empty;
 
             try
             {
-                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                long fileLength = fs.Length;
+                using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan);
+                long fileLength = RandomAccess.GetLength(handle);
+                if (fileLength == 0)
+                    return ReadOnlyMemory<char>.Empty;
                 if (fileLength > int.MaxValue)
                     throw new IOException("File too large");
 
-                using var sr = new StreamReader(fs, System.Text.Encoding.UTF8);
-                char[] buffer = new char[fileLength];
-                int read = sr.ReadBlock(buffer, 0, (int)fileLength);
-                return new ReadOnlyMemory<char>(buffer, 0, read);
+                const int chunkSize = 65536;
+                byte[] rentedChunk = ArrayPool<byte>.Shared.Rent(chunkSize);
+                try
+                {
+                    Decoder countDecoder = Encoding.UTF8.GetDecoder();
+                    long offset = 0;
+                    int totalChars = 0;
+                    bool checkedBom = false;
+
+                    while (offset < fileLength)
+                    {
+                        int toRead = (int)Math.Min(chunkSize, fileLength - offset);
+                        int read = RandomAccess.Read(handle, rentedChunk.AsSpan(0, toRead), offset);
+                        if (read <= 0) break;
+
+                        int startIdx = 0;
+                        if (!checkedBom)
+                        {
+                            checkedBom = true;
+                            if (read >= 3 && rentedChunk[0] == 0xEF && rentedChunk[1] == 0xBB && rentedChunk[2] == 0xBF)
+                            {
+                                startIdx = 3;
+                            }
+                        }
+
+                        bool isLast = offset + read >= fileLength;
+                        if (read > startIdx)
+                        {
+                            totalChars += countDecoder.GetCharCount(rentedChunk.AsSpan(startIdx, read - startIdx), flush: isLast);
+                        }
+                        offset += read;
+                    }
+
+                    if (totalChars == 0)
+                        return ReadOnlyMemory<char>.Empty;
+
+                    char[] result = new char[totalChars];
+                    Decoder decodeDecoder = Encoding.UTF8.GetDecoder();
+                    offset = 0;
+                    int charPos = 0;
+                    checkedBom = false;
+
+                    while (offset < fileLength)
+                    {
+                        int toRead = (int)Math.Min(chunkSize, fileLength - offset);
+                        int read = RandomAccess.Read(handle, rentedChunk.AsSpan(0, toRead), offset);
+                        if (read <= 0) break;
+
+                        int startIdx = 0;
+                        if (!checkedBom)
+                        {
+                            checkedBom = true;
+                            if (read >= 3 && rentedChunk[0] == 0xEF && rentedChunk[1] == 0xBB && rentedChunk[2] == 0xBF)
+                            {
+                                startIdx = 3;
+                            }
+                        }
+
+                        bool isLast = offset + read >= fileLength;
+                        if (read > startIdx)
+                        {
+                            charPos += decodeDecoder.GetChars(
+                                rentedChunk.AsSpan(startIdx, read - startIdx),
+                                result.AsSpan(charPos),
+                                flush: isLast);
+                        }
+                        offset += read;
+                    }
+
+                    return new ReadOnlyMemory<char>(result, 0, charPos);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rentedChunk);
+                }
             }
             catch (Exception ex)
             {

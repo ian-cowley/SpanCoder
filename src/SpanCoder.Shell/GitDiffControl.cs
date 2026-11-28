@@ -6,6 +6,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
@@ -72,11 +73,11 @@ namespace SpanCoder.Shell
                 FontSize = 11,
                 CornerRadius = new CornerRadius(3)
             };
-            stageButton.Click += async (s, e) =>
+            stageButton.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 await _gitProvider.StageFileAsync(_relativePath);
                 _onStatusChanged?.Invoke();
-            };
+            }, "GitDiffStageFile");
             buttonsStack.Children.Add(stageButton);
 
             var unstageButton = new Button
@@ -88,11 +89,11 @@ namespace SpanCoder.Shell
                 FontSize = 11,
                 CornerRadius = new CornerRadius(3)
             };
-            unstageButton.Click += async (s, e) =>
+            unstageButton.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 await _gitProvider.UnstageFileAsync(_relativePath);
                 _onStatusChanged?.Invoke();
-            };
+            }, "GitDiffUnstageFile");
             buttonsStack.Children.Add(unstageButton);
 
             // Diff ListBox

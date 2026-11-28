@@ -14,14 +14,18 @@ namespace SpanCoder.Engine
         private static readonly HttpClient SharedHttpClient = new();
         private readonly LlmClient _llmClient;
         private readonly Action<byte[]> _sendResponse;
+        private readonly AiToolsRegistry _toolsRegistry;
+        private readonly string? _settingsPathOverride;
         private CancellationTokenSource? _activeCts;
         private readonly object _lock = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new();
 
-        public AiAgentCoordinator(Action<byte[]> sendResponse)
+        public AiAgentCoordinator(Action<byte[]> sendResponse, string? settingsPath = null, string? workspaceRoot = null)
         {
             _llmClient = new LlmClient(SharedHttpClient);
             _sendResponse = sendResponse;
+            _settingsPathOverride = settingsPath;
+            _toolsRegistry = new AiToolsRegistry(workspaceRoot);
         }
 
         public void StartRequest(string requestJson)
@@ -205,7 +209,7 @@ namespace SpanCoder.Engine
                                 if (approved)
                                 {
                                     SendToolProgress(toolCall.Id, toolName, "running", $"Executing {toolName}...");
-                                    toolOutput = await AiToolsRegistry.ExecuteToolAsync(toolName, args);
+                                    toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args);
                                 }
                                 else
                                 {
@@ -214,7 +218,7 @@ namespace SpanCoder.Engine
                             }
                             else
                             {
-                                toolOutput = await AiToolsRegistry.ExecuteToolAsync(toolName, args);
+                                toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args);
                             }
 
                             if (toolOutput.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
@@ -281,39 +285,28 @@ namespace SpanCoder.Engine
 
                 return DpapiHelper.Decrypt(encryptedKey);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogWarning($"[AiAgentCoordinator] Failed reading API key for '{provider}' from '{settingsFile}': {ex.Message}", ex);
+            }
 
             return "";
         }
 
         private string GetSettingsFilePath()
         {
-            if (IsRunningInUnitTest())
+            if (!string.IsNullOrWhiteSpace(_settingsPathOverride))
             {
-                return Path.Combine(Path.GetTempPath(), "spancoder_test_settings.json");
+                return _settingsPathOverride;
+            }
+            string? envPath = Environment.GetEnvironmentVariable("SPANCODER_SETTINGS_PATH");
+            if (!string.IsNullOrWhiteSpace(envPath))
+            {
+                return envPath;
             }
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             return Path.Combine(appData, "SpanCoder", "settings.json");
         }
-
-        private static readonly bool IsRunningInUnitTestCached = DetermineIfRunningInUnitTest();
-
-        private static bool DetermineIfRunningInUnitTest()
-        {
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                string name = assembly.FullName ?? "";
-                if (name.Contains("test", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("xunit", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("nunit", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private bool IsRunningInUnitTest() => IsRunningInUnitTestCached;
 
         private string GetSystemPrompt(bool yoloMode)
         {

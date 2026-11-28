@@ -111,26 +111,38 @@ namespace SpanCoder.Shell
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(4, 4, 0, 4)
             };
-            browseBtn.Click += async (s, e) =>
+            browseBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
-                var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                try
                 {
-                    Title = "Select UF2 Firmware Image",
-                    AllowMultiple = false,
-                    FileTypeFilter = new[]
+                    var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
                     {
-                        new FilePickerFileType("UF2 Firmware (*.uf2)")
+                        Title = "Select UF2 Firmware Image",
+                        AllowMultiple = false,
+                        FileTypeFilter = new[]
                         {
-                            Patterns = new[] { "*.uf2" }
+                            new FilePickerFileType("UF2 Firmware (*.uf2)")
+                            {
+                                Patterns = new[] { "*.uf2" }
+                            }
                         }
-                    }
-                });
+                    });
 
-                if (files != null && files.Count > 0)
-                {
-                    _uf2FileTextBox.Text = files[0].Path.LocalPath;
+                    if (files != null && files.Count > 0)
+                    {
+                        _uf2FileTextBox.Text = files[0].Path.LocalPath;
+                    }
                 }
-            };
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[Uf2Flasher] Failed selecting UF2 file: {ex.Message}", ex);
+                    if (_infoText != null)
+                    {
+                        _infoText.Text = $"File selection failed: {ex.Message}";
+                        _infoText.Foreground = Brushes.Red;
+                    }
+                }
+            }, "MicroPythonBrowseUf2");
 
             fileGrid.Children.Add(_uf2FileTextBox); Grid.SetColumn(_uf2FileTextBox, 0);
             fileGrid.Children.Add(browseBtn); Grid.SetColumn(browseBtn, 1);
@@ -194,7 +206,7 @@ namespace SpanCoder.Shell
                 Foreground = Brushes.White,
                 IsEnabled = false
             };
-            _installBtn.Click += (s, e) => StartInstallation();
+            _installBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(StartInstallationAsync(), nameof(StartInstallationAsync));
 
             _cancelBtn = new Button
             {
@@ -351,7 +363,7 @@ namespace SpanCoder.Shell
             }
         }
 
-        private async void StartInstallation()
+        private async Task StartInstallationAsync()
         {
             string targetVolume = _drivePaths[_targetVolumeComboBox.SelectedIndex];
             string uf2Path = _uf2FileTextBox.Text?.Trim() ?? "";

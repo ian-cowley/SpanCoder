@@ -1013,8 +1013,7 @@ EndGlobal";
         Assert.Contains(languages, l => l.Extension == ".java");
 
         var toolbarItems = receivedManifest.ToolbarItems;
-        Assert.Equal(2, toolbarItems.Count);
-        Assert.Contains(toolbarItems, t => t.CommandId == "languages.runPython");
+        Assert.Single(toolbarItems);
         Assert.Contains(toolbarItems, t => t.CommandId == "languages.cargoBuild");
     }
 

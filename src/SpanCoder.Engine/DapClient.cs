@@ -103,7 +103,10 @@ namespace SpanCoder.Engine
                             launchArgs = sb.ToString();
                         }
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+                    {
+                        SpanCoderDiagnostics.LogWarning($"[DapClient] Failed reading debug config '{debugConfigPath}': {ex.Message}");
+                    }
                 }
 
                 SendRequest("launch", launchArgs);
@@ -412,7 +415,13 @@ namespace SpanCoder.Engine
                     SpanCoderDiagnostics.LogWarning($"[DapClient-Err] {line}");
                 }
             }
-            catch { }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[DapClient] Error stream closed: {ex.Message}");
+            }
         }
 
         public void Dispose()
@@ -425,7 +434,10 @@ namespace SpanCoder.Engine
                     _process.Kill();
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[DapClient] Process kill during dispose: {ex.Message}");
+            }
             _process?.Dispose();
         }
     }

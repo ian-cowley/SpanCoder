@@ -10,6 +10,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.Platform.Storage;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
@@ -137,7 +138,7 @@ namespace SpanCoder.Shell
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(4, 4, 0, 4)
             };
-            browseBtn.Click += async (s, e) =>
+            browseBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 var files = await this.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
                 {
@@ -162,7 +163,7 @@ namespace SpanCoder.Shell
                     }
                     _programTextBox.Text = path;
                 }
-            };
+            }, "HardwareBrowseElf");
             progGrid.Children.Add(_programTextBox); Grid.SetColumn(_programTextBox, 0);
             progGrid.Children.Add(browseBtn); Grid.SetColumn(browseBtn, 1);
 

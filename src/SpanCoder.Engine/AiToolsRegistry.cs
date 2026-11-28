@@ -1,163 +1,175 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Engine
 {
-    public static class AiToolsRegistry
+    public sealed class AiToolsRegistry
     {
-        private static readonly string WorkspaceRoot = Directory.GetCurrentDirectory();
+        private const int MaxOutputChars = 256 * 1024;
+        private static readonly string[] SensitiveEnvTokens =
+        {
+            "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSPHRASE"
+        };
 
-        public static List<LlmTool> GetToolsDefinition()
+        private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
+        private static readonly string[] DisallowedShellConstructs =
+        {
+            "$(", "`", "Invoke-Expression", "Invoke-Command", "Start-Process", "&", "||", ";", "|", ">", "<", "\r", "\n", "\0"
+        };
+
+        private static readonly Regex DisallowedCmdletRegex = new(
+            @"\b(iex|icm|saps|Start-Job|sajb|Invoke-Item|ii|New-Service|Register-ScheduledTask)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DisallowedEncodedFlagRegex = new(
+            @"(?:^|\s)--?(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:nd?)?)?)?)?)?)?)?)?)?)?)?)(?=\s|$|:|=)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DisallowedNestedShellRegex = new(
+            @"(?:^|[\s""'/\\])(powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?|sh|bash|zsh|wsl(?:\.exe)?)(?=$|[\s""'])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly IReadOnlyList<LlmTool> CachedTools = BuildToolsDefinition();
+
+        private string _workspaceRoot = "";
+        private string _canonicalWorkspaceRoot = "";
+
+        public string WorkspaceRoot => _workspaceRoot;
+
+        public AiToolsRegistry(string? workspaceRoot = null)
+        {
+            SetWorkspaceRoot(string.IsNullOrWhiteSpace(workspaceRoot) ? Directory.GetCurrentDirectory() : workspaceRoot);
+        }
+
+        public void SetWorkspaceRoot(string workspaceRoot)
+        {
+            if (string.IsNullOrWhiteSpace(workspaceRoot))
+                throw new ArgumentException("Workspace root cannot be empty.", nameof(workspaceRoot));
+
+            string full = Path.GetFullPath(workspaceRoot);
+            _workspaceRoot = full;
+            _canonicalWorkspaceRoot = ResolveCanonicalPath(full);
+        }
+
+        private static List<LlmTool> BuildToolsDefinition()
         {
             return new List<LlmTool>
             {
-                new LlmTool
+                CreateTool("read_file", "Reads a specific line range or full content of a file in the workspace.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {
+                        ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
+                        ""startLine"": { ""type"": ""integer"", ""description"": ""1-based starting line number (optional)."" },
+                        ""endLine"": { ""type"": ""integer"", ""description"": ""1-based ending line number (optional)."" }
+                    },
+                    ""required"": [""path""]
+                }"),
+                CreateTool("write_file", "Overwrites or creates a file in the workspace with new content.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {
+                        ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
+                        ""content"": { ""type"": ""string"", ""description"": ""Full contents of the file."" }
+                    },
+                    ""required"": [""path"", ""content""]
+                }"),
+                CreateTool("edit_file_replace", "Replaces a specific unique contiguous block of text in an existing file.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {
+                        ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
+                        ""target"": { ""type"": ""string"", ""description"": ""The exact text to be replaced (must match existing content exactly)."" },
+                        ""replacement"": { ""type"": ""string"", ""description"": ""The replacement text."" }
+                    },
+                    ""required"": [""path"", ""target"", ""replacement""]
+                }"),
+                CreateTool("list_workspace_files", "Recursively lists all files in the workspace (excluding bin, obj, .git, and .vs folders).", @"{
+                    ""type"": ""object"",
+                    ""properties"": {}
+                }"),
+                CreateTool("search_grep", "Performs a regex text search across all workspace files.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {
+                        ""pattern"": { ""type"": ""string"", ""description"": ""Regular expression search pattern."" }
+                    },
+                    ""required"": [""pattern""]
+                }"),
+                CreateTool("execute_terminal_command", "Executes a shell command in the project directory and returns output.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {
+                        ""command"": { ""type"": ""string"", ""description"": ""The shell command line to run."" }
+                    },
+                    ""required"": [""command""]
+                }"),
+                CreateTool("run_build_and_test", "Compiles the solution and runs the unit/UI test suite.", @"{
+                    ""type"": ""object"",
+                    ""properties"": {}
+                }")
+            };
+        }
+
+        private static LlmTool CreateTool(string name, string description, string schemaJson)
+        {
+            using var doc = JsonDocument.Parse(schemaJson);
+            return new LlmTool
+            {
+                Function = new LlmFunctionDefinition
                 {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "read_file",
-                        Description = "Reads a specific line range or full content of a file in the workspace.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {
-                                ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
-                                ""startLine"": { ""type"": ""integer"", ""description"": ""1-based starting line number (optional)."" },
-                                ""endLine"": { ""type"": ""integer"", ""description"": ""1-based ending line number (optional)."" }
-                            },
-                            ""required"": [""path""]
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "write_file",
-                        Description = "Overwrites or creates a file in the workspace with new content.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {
-                                ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
-                                ""content"": { ""type"": ""string"", ""description"": ""Full contents of the file."" }
-                            },
-                            ""required"": [""path"", ""content""]
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "edit_file_replace",
-                        Description = "Replaces a specific unique contiguous block of text in an existing file.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {
-                                ""path"": { ""type"": ""string"", ""description"": ""Absolute path or relative path to the file."" },
-                                ""target"": { ""type"": ""string"", ""description"": ""The exact text to be replaced (must match existing content exactly)."" },
-                                ""replacement"": { ""type"": ""string"", ""description"": ""The replacement text."" }
-                            },
-                            ""required"": [""path"", ""target"", ""replacement""]
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "list_workspace_files",
-                        Description = "Recursively lists all files in the workspace (excluding bin, obj, .git, and .vs folders).",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {}
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "search_grep",
-                        Description = "Performs a regex text search across all workspace files.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {
-                                ""pattern"": { ""type"": ""string"", ""description"": ""Regular expression search pattern."" }
-                            },
-                            ""required"": [""pattern""]
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "execute_terminal_command",
-                        Description = "Executes a shell command in the project directory and returns output.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {
-                                ""command"": { ""type"": ""string"", ""description"": ""The shell command line to run."" }
-                            },
-                            ""required"": [""command""]
-                        }").RootElement
-                    }
-                },
-                new LlmTool
-                {
-                    Function = new LlmFunctionDefinition
-                    {
-                        Name = "run_build_and_test",
-                        Description = "Compiles the solution and runs the unit/UI test suite.",
-                        Parameters = JsonDocument.Parse(@"
-                        {
-                            ""type"": ""object"",
-                            ""properties"": {}
-                        }").RootElement
-                    }
+                    Name = name,
+                    Description = description,
+                    Parameters = doc.RootElement.Clone()
                 }
             };
         }
 
-        public static async Task<string> ExecuteToolAsync(string name, string argumentsJson)
+        public static List<LlmTool> GetToolsDefinition()
+        {
+            return new List<LlmTool>(CachedTools);
+        }
+
+        public static Task<string> ExecuteToolAsync(string name, string argumentsJson, string? workspaceRoot)
+        {
+            var instance = new AiToolsRegistry(workspaceRoot);
+            return instance.ExecuteToolInstanceAsync(name, argumentsJson);
+        }
+
+        public static Task<string> ExecuteToolAsync(string name, string argumentsJson)
+        {
+            var instance = new AiToolsRegistry(Directory.GetCurrentDirectory());
+            return instance.ExecuteToolInstanceAsync(name, argumentsJson);
+        }
+
+        public async Task<string> ExecuteToolInstanceAsync(string name, string argumentsJson)
         {
             try
             {
                 using var doc = JsonDocument.Parse(argumentsJson);
                 var root = doc.RootElement;
 
-                switch (name)
+                return name switch
                 {
-                    case "read_file":
-                        return ExecuteReadFile(root);
-                    case "write_file":
-                        return ExecuteWriteFile(root);
-                    case "edit_file_replace":
-                        return ExecuteEditFileReplace(root);
-                    case "list_workspace_files":
-                        return ExecuteListWorkspaceFiles();
-                    case "search_grep":
-                        return ExecuteSearchGrep(root);
-                    case "execute_terminal_command":
-                        return await ExecuteTerminalCommandAsync(root);
-                    case "run_build_and_test":
-                        return await ExecuteBuildAndTestAsync();
-                    default:
-                        return $"Error: Unknown tool name '{name}'";
-                }
+                    "read_file" => ExecuteReadFile(root),
+                    "write_file" => ExecuteWriteFile(root),
+                    "edit_file_replace" => ExecuteEditFileReplace(root),
+                    "list_workspace_files" => ExecuteListWorkspaceFiles(),
+                    "search_grep" => ExecuteSearchGrep(root),
+                    "execute_terminal_command" => await ExecuteTerminalCommandAsync(root),
+                    "run_build_and_test" => await ExecuteBuildAndTestAsync(),
+                    _ => $"Error: Unknown tool name '{name}'"
+                };
             }
             catch (Exception ex)
             {
@@ -165,27 +177,187 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static string GetFullPath(string path)
+        private static string NormalizeExtendedPrefix(string fullPath)
         {
-            string fullPath = Path.IsPathRooted(path)
-                ? Path.GetFullPath(path)
-                : Path.GetFullPath(Path.Combine(WorkspaceRoot, path));
-
-            string requiredPrefix = WorkspaceRoot;
-            if (!requiredPrefix.EndsWith(Path.DirectorySeparatorChar))
+            if (fullPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
             {
-                requiredPrefix += Path.DirectorySeparatorChar;
+                return @"\\" + fullPath.Substring(@"\\?\UNC\".Length);
             }
-
-            if (!fullPath.Equals(WorkspaceRoot, StringComparison.OrdinalIgnoreCase) && 
-                !fullPath.StartsWith(requiredPrefix, StringComparison.OrdinalIgnoreCase))
+            if (fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
             {
-                throw new UnauthorizedAccessException($"Access denied: Path '{path}' resolves to '{fullPath}', which is outside the workspace root '{WorkspaceRoot}'.");
+                return fullPath.Substring(@"\\?\".Length);
             }
             return fullPath;
         }
 
-        private static string ExecuteReadFile(JsonElement args)
+        internal static string ResolveCanonicalPath(string path)
+        {
+            string fullPath = NormalizeExtendedPrefix(Path.GetFullPath(path));
+            const int maxLinkHops = 64;
+            int hopCount = 0;
+
+            try
+            {
+                string? root = Path.GetPathRoot(fullPath);
+                if (string.IsNullOrEmpty(root))
+                    return fullPath;
+
+                var remaining = new Queue<string>(
+                    fullPath.Substring(root.Length)
+                        .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries));
+
+                string current = root;
+                while (remaining.Count > 0)
+                {
+                    string segment = remaining.Dequeue();
+                    current = Path.Combine(current, segment);
+
+                    FileAttributes attrs;
+                    try
+                    {
+                        attrs = File.GetAttributes(current);
+                    }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        while (remaining.Count > 0)
+                        {
+                            current = Path.Combine(current, remaining.Dequeue());
+                        }
+                        return NormalizeExtendedPrefix(Path.GetFullPath(current));
+                    }
+
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        FileSystemInfo? target = (attrs & FileAttributes.Directory) != 0
+                            ? new DirectoryInfo(current).ResolveLinkTarget(returnFinalTarget: true)
+                            : new FileInfo(current).ResolveLinkTarget(returnFinalTarget: true);
+
+                        if (target != null)
+                        {
+                            hopCount++;
+                            if (hopCount > maxLinkHops)
+                            {
+                                throw new UnauthorizedAccessException($"Access denied: Symbolic link depth exceeded {maxLinkHops} hops for '{fullPath}'.");
+                            }
+
+                            string targetFull = NormalizeExtendedPrefix(Path.GetFullPath(target.FullName));
+                            string? targetRoot = Path.GetPathRoot(targetFull);
+                            if (string.IsNullOrEmpty(targetRoot))
+                            {
+                                throw new UnauthorizedAccessException($"Access denied: Invalid link target '{targetFull}' for '{fullPath}'.");
+                            }
+
+                            var nextQueue = new Queue<string>(
+                                targetFull.Substring(targetRoot.Length)
+                                    .Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries));
+                            while (remaining.Count > 0)
+                            {
+                                nextQueue.Enqueue(remaining.Dequeue());
+                            }
+
+                            current = targetRoot;
+                            remaining = nextQueue;
+                        }
+                    }
+                }
+
+                return NormalizeExtendedPrefix(Path.GetFullPath(current));
+            }
+            catch (Exception ex) when (ex is IOException or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[AiToolsRegistry] Failed resolving symlink target for '{fullPath}': {ex.Message}");
+                throw new UnauthorizedAccessException($"Access denied: Failed resolving canonical path for '{fullPath}': {ex.Message}", ex);
+            }
+        }
+
+        private bool IsWithinWorkspace(string canonicalPath)
+        {
+            string normalizedTarget = Path.TrimEndingDirectorySeparator(Path.GetFullPath(canonicalPath));
+            string normalizedRoot = Path.TrimEndingDirectorySeparator(_canonicalWorkspaceRoot);
+
+            if (normalizedTarget.Equals(normalizedRoot, PathComparison))
+                return true;
+
+            string requiredPrefix = normalizedRoot.EndsWith(Path.DirectorySeparatorChar)
+                ? normalizedRoot
+                : normalizedRoot + Path.DirectorySeparatorChar;
+
+            return normalizedTarget.StartsWith(requiredPrefix, PathComparison);
+        }
+
+        private bool TryGetSafeDirectoryCanonicalPath(string dirPath, out string canonicalPath)
+        {
+            canonicalPath = "";
+            try
+            {
+                var info = new DirectoryInfo(dirPath);
+                if (!info.Exists) return false;
+
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target == null) return false;
+                    canonicalPath = ResolveCanonicalPath(target.FullName);
+                }
+                else
+                {
+                    canonicalPath = ResolveCanonicalPath(info.FullName);
+                }
+
+                return IsWithinWorkspace(canonicalPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[AiToolsRegistry] Skipping unsafe/unreadable directory '{dirPath}': {ex.Message}");
+                return false;
+            }
+        }
+
+        private bool IsSafeWorkspaceFile(string filePath)
+        {
+            try
+            {
+                var info = new FileInfo(filePath);
+                if (!info.Exists) return false;
+
+                string canonical;
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    var target = info.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target == null) return false;
+                    canonical = ResolveCanonicalPath(target.FullName);
+                }
+                else
+                {
+                    canonical = ResolveCanonicalPath(info.FullName);
+                }
+
+                return IsWithinWorkspace(canonical);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[AiToolsRegistry] Skipping unsafe/unreadable file '{filePath}': {ex.Message}");
+                return false;
+            }
+        }
+
+        internal string GetFullPath(string path)
+        {
+            string fullPath = Path.IsPathRooted(path)
+                ? Path.GetFullPath(path)
+                : Path.GetFullPath(Path.Combine(_workspaceRoot, path));
+
+            string canonicalTarget = ResolveCanonicalPath(fullPath);
+
+            if (!IsWithinWorkspace(canonicalTarget))
+            {
+                throw new UnauthorizedAccessException($"Access denied: Path '{path}' resolves to '{canonicalTarget}', which is outside the workspace root '{_canonicalWorkspaceRoot}'.");
+            }
+
+            return canonicalTarget;
+        }
+
+        private string ExecuteReadFile(JsonElement args)
         {
             if (!args.TryGetProperty("path", out var pathProp) || pathProp.GetString() is not string path)
                 return "Error: Missing parameter 'path'";
@@ -223,7 +395,7 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static string ExecuteWriteFile(JsonElement args)
+        private string ExecuteWriteFile(JsonElement args)
         {
             if (!args.TryGetProperty("path", out var pathProp) || pathProp.GetString() is not string path)
                 return "Error: Missing parameter 'path'";
@@ -247,7 +419,7 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static string ExecuteEditFileReplace(JsonElement args)
+        private string ExecuteEditFileReplace(JsonElement args)
         {
             if (!args.TryGetProperty("path", out var pathProp) || pathProp.GetString() is not string path)
                 return "Error: Missing parameter 'path'";
@@ -265,14 +437,13 @@ namespace SpanCoder.Engine
                     return $"Error: File '{path}' appears to be a binary file. Editing binary files is not supported.";
 
                 string content = File.ReadAllText(fullPath);
-                
-                // Count occurrences
+
                 int index = content.IndexOf(target, StringComparison.Ordinal);
                 if (index == -1)
                 {
                     return $"Error: Target text was not found in '{fullPath}'. Check formatting and indentation.";
                 }
-                
+
                 int secondIndex = content.IndexOf(target, index + target.Length, StringComparison.Ordinal);
                 if (secondIndex != -1)
                 {
@@ -289,18 +460,23 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static string ExecuteListWorkspaceFiles()
+        private string ExecuteListWorkspaceFiles()
         {
             try
             {
-                var ignoredDirs = new HashSet<string> { ".git", ".vs", "bin", "obj", "nuget-local", "node_modules" };
+                var ignoredDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".git", ".vs", "bin", "obj", "nuget-local", "node_modules" };
+                var visitedDirs = new HashSet<string>(PathComparer);
                 var files = new List<string>();
 
                 void Walk(string dir)
                 {
+                    if (!TryGetSafeDirectoryCanonicalPath(dir, out string canonicalDir) || !visitedDirs.Add(canonicalDir))
+                        return;
+
                     foreach (var file in Directory.GetFiles(dir))
                     {
-                        files.Add(Path.GetRelativePath(WorkspaceRoot, file).Replace('\\', '/'));
+                        if (!IsSafeWorkspaceFile(file)) continue;
+                        files.Add(Path.GetRelativePath(_workspaceRoot, file).Replace('\\', '/'));
                     }
                     foreach (var subDir in Directory.GetDirectories(dir))
                     {
@@ -312,7 +488,7 @@ namespace SpanCoder.Engine
                     }
                 }
 
-                Walk(WorkspaceRoot);
+                Walk(_workspaceRoot);
                 return string.Join("\n", files);
             }
             catch (Exception ex)
@@ -321,23 +497,29 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static string ExecuteSearchGrep(JsonElement args)
+        private string ExecuteSearchGrep(JsonElement args)
         {
             if (!args.TryGetProperty("pattern", out var patProp) || patProp.GetString() is not string pattern)
                 return "Error: Missing parameter 'pattern'";
 
             try
             {
-                var regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+                var regex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(2));
                 var results = new List<string>();
-                var ignoredDirs = new HashSet<string> { ".git", ".vs", "bin", "obj", "nuget-local", "node_modules" };
+                var ignoredDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".git", ".vs", "bin", "obj", "nuget-local", "node_modules" };
+                var visitedDirs = new HashSet<string>(PathComparer);
 
                 void Scan(string dir)
                 {
+                    if (results.Count > 100) return;
+                    if (!TryGetSafeDirectoryCanonicalPath(dir, out string canonicalDir) || !visitedDirs.Add(canonicalDir))
+                        return;
+
                     foreach (var file in Directory.GetFiles(dir))
                     {
-                        // Skip binaries
-                        string ext = Path.GetExtension(file).ToLower();
+                        if (!IsSafeWorkspaceFile(file)) continue;
+
+                        string ext = Path.GetExtension(file).ToLowerInvariant();
                         if (ext == ".dll" || ext == ".exe" || ext == ".nupkg" || ext == ".pdb" || ext == ".png") continue;
 
                         try
@@ -347,16 +529,20 @@ namespace SpanCoder.Engine
                             {
                                 if (regex.IsMatch(lines[i]))
                                 {
-                                    string relative = Path.GetRelativePath(WorkspaceRoot, file).Replace('\\', '/');
+                                    string relative = Path.GetRelativePath(_workspaceRoot, file).Replace('\\', '/');
                                     results.Add($"{relative}:{i + 1}: {lines[i].Trim()}");
-                                    if (results.Count > 100) return; // Limit results
+                                    if (results.Count > 100) return;
                                 }
                             }
                         }
-                        catch { }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RegexMatchTimeoutException)
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[AiToolsRegistry] Skipping file '{file}' during grep: {ex.Message}");
+                        }
                     }
                     foreach (var subDir in Directory.GetDirectories(dir))
                     {
+                        if (results.Count > 100) return;
                         var name = Path.GetFileName(subDir);
                         if (!ignoredDirs.Contains(name))
                         {
@@ -365,7 +551,7 @@ namespace SpanCoder.Engine
                     }
                 }
 
-                Scan(WorkspaceRoot);
+                Scan(_workspaceRoot);
 
                 if (results.Count == 0) return "No matches found.";
                 if (results.Count > 100) return string.Join("\n", results.Take(100)) + "\n... (more than 100 results found, list truncated)";
@@ -377,37 +563,129 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static async Task<string> ExecuteTerminalCommandAsync(JsonElement args)
+        internal static bool ContainsDisallowedShellConstruct(string command, out string reason)
+        {
+            if (string.IsNullOrWhiteSpace(command))
+            {
+                reason = "Command cannot be empty.";
+                return true;
+            }
+
+            foreach (var token in DisallowedShellConstructs)
+            {
+                if (command.Contains(token, StringComparison.OrdinalIgnoreCase))
+                {
+                    reason = $"Command rejected: disallowed shell metacharacter or substitution '{token}' detected.";
+                    return true;
+                }
+            }
+
+            var cmdletMatch = DisallowedCmdletRegex.Match(command);
+            if (cmdletMatch.Success)
+            {
+                reason = $"Command rejected: disallowed '{cmdletMatch.Value}' invocation detected.";
+                return true;
+            }
+
+            if (DisallowedEncodedFlagRegex.IsMatch(command))
+            {
+                reason = "Command rejected: disallowed PowerShell encoded command flag detected.";
+                return true;
+            }
+
+            var shellMatch = DisallowedNestedShellRegex.Match(command);
+            if (shellMatch.Success)
+            {
+                reason = $"Command rejected: nested shell invocation '{shellMatch.Groups[1].Value}' detected.";
+                return true;
+            }
+
+            reason = "";
+            return false;
+        }
+
+        private static void ScrubSensitiveEnvironmentVariables(ProcessStartInfo psi)
+        {
+            var keysToRemove = new List<string>();
+            foreach (var key in psi.Environment.Keys)
+            {
+                foreach (var sensitive in SensitiveEnvTokens)
+                {
+                    if (key.Contains(sensitive, StringComparison.OrdinalIgnoreCase))
+                    {
+                        keysToRemove.Add(key);
+                        break;
+                    }
+                }
+            }
+
+            foreach (var key in keysToRemove)
+            {
+                psi.Environment.Remove(key);
+            }
+        }
+
+        private static void AppendCappedLine(StringBuilder sb, object sbLock, string line)
+        {
+            lock (sbLock)
+            {
+                if (sb.Length >= MaxOutputChars) return;
+                int remaining = MaxOutputChars - sb.Length;
+                if (line.Length + Environment.NewLine.Length <= remaining)
+                {
+                    sb.AppendLine(line);
+                }
+                else
+                {
+                    sb.Append(line.AsSpan(0, Math.Max(0, remaining - 16)));
+                    sb.Append("...[truncated]");
+                }
+            }
+        }
+
+        private async Task<string> ExecuteTerminalCommandAsync(JsonElement args)
         {
             if (!args.TryGetProperty("command", out var cmdProp) || cmdProp.GetString() is not string command)
                 return "Error: Missing parameter 'command'";
 
-            string shell = "powershell.exe";
-            string arguments = $"-Command \"{command.Replace("\"", "\\\"")}\"";
+            if (ContainsDisallowedShellConstruct(command, out string rejectReason))
+                return $"Error: {rejectReason}";
 
-            if (!OperatingSystem.IsWindows())
-            {
-                shell = "/bin/sh";
-                arguments = $"-c \"{command.Replace("\"", "\\\"")}\"";
-            }
+            string shell = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/sh";
 
             try
             {
                 using var process = new Process();
-                process.StartInfo = new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = shell,
-                    Arguments = arguments,
-                    WorkingDirectory = WorkspaceRoot,
+                    WorkingDirectory = _workspaceRoot,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
 
+                if (OperatingSystem.IsWindows())
+                {
+                    psi.ArgumentList.Add("-NoProfile");
+                    psi.ArgumentList.Add("-NonInteractive");
+                    psi.ArgumentList.Add("-Command");
+                    psi.ArgumentList.Add(command);
+                }
+                else
+                {
+                    psi.ArgumentList.Add("-c");
+                    psi.ArgumentList.Add(command);
+                }
+
+                ScrubSensitiveEnvironmentVariables(psi);
+                process.StartInfo = psi;
+
                 var sb = new StringBuilder();
-                process.OutputDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
-                process.ErrorDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine($"[Error] {e.Data}"); };
+                var sbLock = new object();
+                process.OutputDataReceived += (s, e) => { if (e.Data != null) AppendCappedLine(sb, sbLock, e.Data); };
+                process.ErrorDataReceived += (s, e) => { if (e.Data != null) AppendCappedLine(sb, sbLock, $"[Error] {e.Data}"); };
 
                 process.Start();
                 process.BeginOutputReadLine();
@@ -418,11 +696,19 @@ namespace SpanCoder.Engine
 
                 if (await Task.WhenAny(runTask, timeout) == timeout)
                 {
-                    process.Kill(true);
-                    return sb.ToString() + "\n[Error: Command execution timed out after 60 seconds]";
+                    try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException) { }
+                    lock (sbLock)
+                    {
+                        return sb.ToString() + "\n[Error: Command execution timed out after 60 seconds]";
+                    }
                 }
 
-                return sb.ToString();
+                await runTask;
+                process.WaitForExit();
+                lock (sbLock)
+                {
+                    return sb.ToString();
+                }
             }
             catch (Exception ex)
             {
@@ -430,9 +716,9 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static async Task<string> ExecuteBuildAndTestAsync()
+        private async Task<string> ExecuteBuildAndTestAsync()
         {
-            string slnxFile = Path.Combine(WorkspaceRoot, "SpanCoder.slnx");
+            string slnxFile = Path.Combine(_workspaceRoot, "SpanCoder.slnx");
             if (!File.Exists(slnxFile))
             {
                 return "Error: SpanCoder.slnx solution file not found in the workspace root.";
@@ -440,9 +726,8 @@ namespace SpanCoder.Engine
 
             var sb = new StringBuilder();
             sb.AppendLine("=== Triggering Build ===");
-            
-            // 1. Run build
-            var buildOutput = await RunCliAsync("dotnet", $"build \"{slnxFile}\"");
+
+            var buildOutput = await RunCliAsync("dotnet", new[] { "build", slnxFile });
             sb.AppendLine(buildOutput);
 
             if (buildOutput.Contains("Build FAILED") || buildOutput.Contains("error CS"))
@@ -452,44 +737,53 @@ namespace SpanCoder.Engine
             }
 
             sb.AppendLine("=== Triggering Tests ===");
-            
-            // 2. Run test
-            var testOutput = await RunCliAsync("dotnet", $"test \"{slnxFile}\" --no-build");
+
+            var testOutput = await RunCliAsync("dotnet", new[] { "test", slnxFile, "--no-build" });
             sb.AppendLine(testOutput);
 
             return sb.ToString();
         }
 
-        private static async Task<string> RunCliAsync(string filename, string arguments)
+        private async Task<string> RunCliAsync(string filename, string[] arguments)
         {
             try
             {
                 using var process = new Process();
-                process.StartInfo = new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = filename,
-                    Arguments = arguments,
-                    WorkingDirectory = WorkspaceRoot,
+                    WorkingDirectory = _workspaceRoot,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                foreach (var arg in arguments)
+                {
+                    psi.ArgumentList.Add(arg);
+                }
+                ScrubSensitiveEnvironmentVariables(psi);
+                process.StartInfo = psi;
 
                 var sb = new StringBuilder();
-                process.OutputDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
-                process.ErrorDataReceived += (s, e) => { if (e.Data != null) sb.AppendLine(e.Data); };
+                var sbLock = new object();
+                process.OutputDataReceived += (s, e) => { if (e.Data != null) AppendCappedLine(sb, sbLock, e.Data); };
+                process.ErrorDataReceived += (s, e) => { if (e.Data != null) AppendCappedLine(sb, sbLock, e.Data); };
 
                 process.Start();
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
 
                 await process.WaitForExitAsync();
-                return sb.ToString();
+                process.WaitForExit();
+                lock (sbLock)
+                {
+                    return sb.ToString();
+                }
             }
             catch (Exception ex)
             {
-                return $"Error running {filename} {arguments}: {ex.Message}";
+                return $"Error running {filename}: {ex.Message}";
             }
         }
 
@@ -497,7 +791,7 @@ namespace SpanCoder.Engine
         {
             try
             {
-                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read);
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                 byte[] buffer = new byte[8000];
                 int read = stream.Read(buffer, 0, buffer.Length);
                 for (int i = 0; i < read; i++)
@@ -509,8 +803,9 @@ namespace SpanCoder.Engine
                 }
                 return false;
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                SpanCoderDiagnostics.LogWarning($"[AiToolsRegistry] Failed binary check for '{path}': {ex.Message}");
                 return false;
             }
         }

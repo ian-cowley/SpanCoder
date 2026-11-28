@@ -13,8 +13,6 @@ namespace SpanCoder.Extensions.Languages
 
         internal static async Task Main(string[] args)
         {
-            SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
-
             int port = 0;
             for (int i = 0; i < args.Length; i++)
             {
@@ -28,6 +26,11 @@ namespace SpanCoder.Extensions.Languages
             {
                 SpanCoderDiagnostics.LogInformation("Usage: plugin --port <port>");
                 return;
+            }
+
+            if (ReferenceEquals(SpanCoderDiagnostics.Logger, NullGlacierLogger.Instance))
+            {
+                SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
             }
 
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -99,27 +102,7 @@ namespace SpanCoder.Extensions.Languages
 
                         SpanCoderDiagnostics.LogInformation($"[LanguagesPlugin] Received command: {commandId}");
 
-                        if (commandId == "languages.runPython")
-                        {
-                            _ = Task.Run(async () =>
-                            {
-                                try
-                                {
-                                    await UpdateStatusBarAsync(stream, "languages-status", "Py: Running...", "Python script is executing");
-                                    var result = await RunPythonScriptAsync(activeFilePath, activeContent);
-                                    string text = result.Success ? "Py: Run Success" : "Py: Run Failed";
-                                    string tooltip = result.Output;
-                                    if (tooltip.Length > 500) tooltip = tooltip.Substring(0, 500) + "...";
-                                    await UpdateStatusBarAsync(stream, "languages-status", text, tooltip);
-                                }
-                                catch (Exception ex)
-                                {
-                                    SpanCoderDiagnostics.LogError($"[LanguagesPlugin] Error running script: {ex.Message}");
-                                    await UpdateStatusBarAsync(stream, "languages-status", "Py: Run Error", ex.Message);
-                                }
-                            });
-                        }
-                        else if (commandId == "languages.cargoBuild")
+                        if (commandId == "languages.cargoBuild")
                         {
                             _ = Task.Run(async () =>
                             {
@@ -158,12 +141,6 @@ namespace SpanCoder.Extensions.Languages
             }
         }
 
-        internal static Task<(bool Success, string Output)> RunPythonScriptAsync(string filePath, string content)
-        {
-            // Pure C# .NET 10 runtime policy: external Python subprocess execution is prohibited.
-            return Task.FromResult((false, "External Python subprocess execution is disabled under the pure C# .NET 10 runtime policy."));
-        }
-
         internal static string FindCargoProjectDir(string filePath)
         {
             if (string.IsNullOrEmpty(filePath)) return "";
@@ -179,7 +156,10 @@ namespace SpanCoder.Extensions.Languages
                     dir = Path.GetDirectoryName(dir);
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[LanguagesPlugin] Cargo project probe failed for '{filePath}': {ex.Message}");
+            }
             return "";
         }
 

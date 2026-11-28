@@ -15,26 +15,29 @@ namespace SpanCoder.Shell
 
         static KeybindingsManager()
         {
-            if (IsRunningInUnitTest())
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SPANCODER_KEYBINDINGS_PATH")))
             {
                 try
                 {
-                    string path = GetDefaultKeybindingsFilePath();
-                    if (File.Exists(path))
+                    if (File.Exists(KeybindingsFilePath))
                     {
-                        File.Delete(path);
+                        File.Delete(KeybindingsFilePath);
                     }
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[KeybindingsManager] Failed deleting custom keybindings file '{KeybindingsFilePath}': {ex.Message}");
+                }
             }
             Load();
         }
 
         private static string GetDefaultKeybindingsFilePath()
         {
-            if (IsRunningInUnitTest())
+            string? envPath = Environment.GetEnvironmentVariable("SPANCODER_KEYBINDINGS_PATH");
+            if (!string.IsNullOrWhiteSpace(envPath))
             {
-                return Path.Combine(Path.GetTempPath(), "spancoder_test_keybindings.json");
+                return envPath;
             }
             return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -42,25 +45,6 @@ namespace SpanCoder.Shell
                 "keybindings.json"
             );
         }
-
-        private static readonly bool IsRunningInUnitTestCached = DetermineIfRunningInUnitTest();
-
-        private static bool DetermineIfRunningInUnitTest()
-        {
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                string name = assembly.FullName ?? "";
-                if (name.Contains("test", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("xunit", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("nunit", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool IsRunningInUnitTest() => IsRunningInUnitTestCached;
 
         public static string GetShortcut(string commandId, string defaultShortcut)
         {

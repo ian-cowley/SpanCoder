@@ -292,8 +292,8 @@ namespace SpanCoder.Shell
 
             var leftButtonsStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
 
-            _findPrevBtn = CreateStandardButton("Find Previous", () => FindPrevious());
-            _findNextBtn = CreateStandardButton("Find Next", () => FindNext());
+            _findPrevBtn = CreateStandardButton("Find Previous", () => SpanCoderDiagnostics.FireAndForget(FindPreviousAsync(), nameof(FindPreviousAsync)));
+            _findNextBtn = CreateStandardButton("Find Next", () => SpanCoderDiagnostics.FireAndForget(FindNextAsync(), nameof(FindNextAsync)));
             _skipFileBtn = CreateStandardButton("Skip File", () => { });
 
             leftButtonsStack.Children.Add(_findPrevBtn);
@@ -316,7 +316,7 @@ namespace SpanCoder.Shell
                 Cursor = new Cursor(StandardCursorType.Hand),
                 IsVisible = !showReplace
             };
-            _findAllBtn.Click += (s, e) => TriggerSearchAll();
+            _findAllBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(TriggerSearchAllAsync(), nameof(TriggerSearchAllAsync));
             bottomButtonsGrid.Children.Add(_findAllBtn);
             Grid.SetColumn(_findAllBtn, 2);
 
@@ -417,7 +417,7 @@ namespace SpanCoder.Shell
                 }
                 else
                 {
-                    TriggerSearchAll();
+                    SpanCoderDiagnostics.FireAndForget(TriggerSearchAllAsync(), nameof(TriggerSearchAllAsync));
                 }
                 e.Handled = true;
             }
@@ -443,7 +443,7 @@ namespace SpanCoder.Shell
             return _searchResults.Count > 0;
         }
 
-        private async void FindNext()
+        private async Task FindNextAsync()
         {
             bool hasResults = await RunSearchIfNeeded();
             if (!hasResults) return;
@@ -452,7 +452,7 @@ namespace SpanCoder.Shell
             NavigateToResult(_searchResults[_currentResultIndex]);
         }
 
-        private async void FindPrevious()
+        private async Task FindPreviousAsync()
         {
             bool hasResults = await RunSearchIfNeeded();
             if (!hasResults) return;
@@ -553,7 +553,7 @@ namespace SpanCoder.Shell
             }
         }
 
-        private async void TriggerSearchAll()
+        private async Task TriggerSearchAllAsync()
         {
             await SearchWorkspaceInternal();
             _owner.DisplayWorkspaceSearchResults(_findBox.Text ?? "", _searchResults);
@@ -578,7 +578,7 @@ namespace SpanCoder.Shell
             }
 
             _owner.ReplaceWorkspaceMatches(searchPattern, replace, caseSensitive);
-            TriggerSearchAll();
+            SpanCoderDiagnostics.FireAndForget(TriggerSearchAllAsync(), nameof(TriggerSearchAllAsync));
         }
     }
 }

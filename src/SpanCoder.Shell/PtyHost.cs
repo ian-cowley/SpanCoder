@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -10,7 +11,7 @@ using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
-    public class PtyHost : IDisposable
+    public partial class PtyHost : IDisposable
     {
         public event Action<byte[], int>? DataReceived;
         public event Action? Exited;
@@ -63,9 +64,9 @@ namespace SpanCoder.Shell
             Write(bytes, 0, bytes.Length);
         }
 
-        public void Write(byte[] bytes, int offset, int count)
+        public unsafe void Write(byte[] bytes, int offset, int count)
         {
-            if (_isDisposed) return;
+            if (_isDisposed || count <= 0) return;
 
             try
             {
@@ -81,15 +82,9 @@ namespace SpanCoder.Shell
                 }
                 else if (_unixFd != -1)
                 {
-                    if (offset == 0)
+                    fixed (byte* pBytes = &bytes[offset])
                     {
-                        write(_unixFd, bytes, count);
-                    }
-                    else
-                    {
-                        byte[] slice = new byte[count];
-                        Buffer.BlockCopy(bytes, offset, slice, 0, count);
-                        write(_unixFd, slice, count);
+                        write(_unixFd, pBytes, count);
                     }
                 }
             }
@@ -115,7 +110,10 @@ namespace SpanCoder.Shell
             _isFallback = true;
             _process = new Process();
             _process.StartInfo.FileName = shellPath;
-            _process.StartInfo.Arguments = string.Join(" ", args);
+            foreach (var arg in args)
+            {
+                _process.StartInfo.ArgumentList.Add(arg);
+            }
             _process.StartInfo.WorkingDirectory = workingDir;
             _process.StartInfo.RedirectStandardInput = true;
             _process.StartInfo.RedirectStandardOutput = true;
@@ -127,16 +125,18 @@ namespace SpanCoder.Shell
             {
                 if (!_process.Start()) return false;
             }
-            catch
+            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
             {
+                SpanCoderDiagnostics.LogWarning($"[PtyHost] Fallback shell '{shellPath}' failed ({ex.Message}); trying default shell.");
                 try
                 {
                     _process.StartInfo.FileName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "cmd.exe" : "/bin/sh";
-                    _process.StartInfo.Arguments = "";
+                    _process.StartInfo.ArgumentList.Clear();
                     if (!_process.Start()) return false;
                 }
-                catch
+                catch (Exception ex2) when (ex2 is Win32Exception or IOException or InvalidOperationException)
                 {
+                    SpanCoderDiagnostics.LogError($"[PtyHost] Default fallback shell failed: {ex2.Message}");
                     return false;
                 }
             }
@@ -150,10 +150,16 @@ namespace SpanCoder.Shell
             {
                 try
                 {
-                    await _process.WaitForExitAsync();
+                    await _process.WaitForExitAsync(_cts?.Token ?? CancellationToken.None);
                     Exited?.Invoke();
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Fallback wait exit ended: {ex.Message}");
+                }
             });
 
             return true;
@@ -170,10 +176,21 @@ namespace SpanCoder.Shell
                     {
                         int read = await stream.ReadAsync(buffer, 0, buffer.Length, _cts.Token);
                         if (read <= 0) break;
-                        DataReceived?.Invoke(buffer, read);
+                        byte[] chunk = buffer.AsSpan(0, read).ToArray();
+                        DataReceived?.Invoke(chunk, read);
                     }
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Fallback read loop closed: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[PtyHost] Fallback read loop unexpected error: {ex.Message}");
+                }
             });
         }
 
@@ -197,9 +214,9 @@ namespace SpanCoder.Shell
         private struct STARTUPINFO
         {
             public int cb;
-            public string lpReserved;
-            public string lpDesktop;
-            public string lpTitle;
+            public IntPtr lpReserved;
+            public IntPtr lpDesktop;
+            public IntPtr lpTitle;
             public int dwX;
             public int dwY;
             public int dwXSize;
@@ -225,34 +242,38 @@ namespace SpanCoder.Shell
             public int dwThreadId;
         }
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int CreatePseudoConsole(COORD size, SafeFileHandle hInput, SafeFileHandle hOutput, uint flags, out IntPtr phpc);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial int CreatePseudoConsole(COORD size, SafeFileHandle hInput, SafeFileHandle hOutput, uint flags, out IntPtr phpc);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int ClosePseudoConsole(IntPtr hpc);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial int ClosePseudoConsole(IntPtr hpc);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int ResizePseudoConsole(IntPtr hpc, COORD size);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial int ResizePseudoConsole(IntPtr hpc, COORD size);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CreatePipe(out SafeFileHandle hReadPipe, out SafeFileHandle hWritePipe, IntPtr lpPipeAttributes, uint nSize);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool CreatePipe(out SafeFileHandle hReadPipe, out SafeFileHandle hWritePipe, IntPtr lpPipeAttributes, uint nSize);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool CreateProcessW(
+        [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool CreateProcessW(
             string lpApplicationName,
-            string lpCommandLine,
+            char* lpCommandLine,
             IntPtr lpProcessAttributes,
             IntPtr lpThreadAttributes,
-            bool bInheritHandles,
+            [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
             uint dwCreationFlags,
             IntPtr lpEnvironment,
             string lpCurrentDirectory,
@@ -262,7 +283,7 @@ namespace SpanCoder.Shell
         private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
         private const IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = (IntPtr)0x00020016;
 
-        private bool StartWindowsConPty(string shellPath, string[] args, string workingDir, int cols, int rows)
+        private unsafe bool StartWindowsConPty(string shellPath, string[] args, string workingDir, int cols, int rows)
         {
             if (!CreatePipe(out var hInputRead, out _hInputWrite, IntPtr.Zero, 0)) return false;
             if (!CreatePipe(out _hOutputRead, out var hOutputWrite, IntPtr.Zero, 0))
@@ -313,24 +334,30 @@ namespace SpanCoder.Shell
             }
 
             var siEx = new STARTUPINFOEX();
-            siEx.StartupInfo.cb = Marshal.SizeOf<STARTUPINFOEX>();
+            siEx.StartupInfo.cb = sizeof(STARTUPINFOEX);
             siEx.lpAttributeList = lpAttributeList;
 
             string cmdLine = args.Length > 0
                 ? $"\"{shellPath}\" {string.Join(" ", args)}"
                 : $"\"{shellPath}\"";
+            char[] cmdBuf = (cmdLine + '\0').ToCharArray();
 
-            bool success = CreateProcessW(
-                shellPath,
-                cmdLine,
-                IntPtr.Zero,
-                IntPtr.Zero,
-                false,
-                EXTENDED_STARTUPINFO_PRESENT,
-                IntPtr.Zero,
-                workingDir,
-                ref siEx,
-                out var pi);
+            PROCESS_INFORMATION pi;
+            bool success;
+            fixed (char* pCmd = cmdBuf)
+            {
+                success = CreateProcessW(
+                    shellPath,
+                    pCmd,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    IntPtr.Zero,
+                    workingDir,
+                    ref siEx,
+                    out pi);
+            }
 
             Marshal.FreeHGlobal(pPC);
             DeleteProcThreadAttributeList(lpAttributeList);
@@ -366,10 +393,21 @@ namespace SpanCoder.Shell
                     {
                         int read = fs.Read(buffer, 0, buffer.Length);
                         if (read <= 0) break;
-                        DataReceived?.Invoke(buffer, read);
+                        byte[] chunk = buffer.AsSpan(0, read).ToArray();
+                        DataReceived?.Invoke(chunk, read);
                     }
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[PtyHost] ConPTY read loop closed: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[PtyHost] ConPTY read loop unexpected error: {ex.Message}");
+                }
                 finally
                 {
                     Exited?.Invoke();
@@ -398,42 +436,43 @@ namespace SpanCoder.Shell
 
         #region Unix PTY
 
-        [DllImport("libutil", SetLastError = true)]
-        private static extern int forkpty(out int amaster, IntPtr name, IntPtr termp, IntPtr winp);
+        [LibraryImport("libutil", SetLastError = true)]
+        private static partial int forkpty(out int amaster, IntPtr name, IntPtr termp, IntPtr winp);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int execvp(IntPtr file, IntPtr[] argv);
+        [LibraryImport("libc", SetLastError = true)]
+        private static unsafe partial int execvp(IntPtr file, IntPtr* argv);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int chdir(IntPtr path);
+        [LibraryImport("libc", SetLastError = true)]
+        private static partial int chdir(IntPtr path);
 
-        [DllImport("libc")]
-        private static extern void _exit(int status);
+        [LibraryImport("libc")]
+        private static partial void _exit(int status);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int kill(int pid, int sig);
+        [LibraryImport("libc", SetLastError = true)]
+        private static partial int kill(int pid, int sig);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int waitpid(int pid, out int status, int options);
+        [LibraryImport("libc", SetLastError = true)]
+        private static partial int waitpid(int pid, out int status, int options);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int write(int fd, byte[] buf, int count);
+        [LibraryImport("libc", SetLastError = true)]
+        private static unsafe partial int write(int fd, byte* buf, int count);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int read(int fd, byte[] buf, int count);
+        [LibraryImport("libc", SetLastError = true)]
+        private static unsafe partial int read(int fd, byte* buf, int count);
 
-        [DllImport("libc", SetLastError = true)]
-        private static extern int close(int fd);
+        [LibraryImport("libc", SetLastError = true)]
+        private static partial int close(int fd);
 
         private int _unixFd = -1;
         private int _unixChildPid = -1;
 
-        private bool StartUnixPty(string shellPath, string[] args, string workingDir, int cols, int rows)
+        private unsafe bool StartUnixPty(string shellPath, string[] args, string workingDir, int cols, int rows)
         {
             // Pre-marshal all UTF-8 buffers BEFORE forkpty() so the forked child never touches the managed heap or malloc
             IntPtr nativeWorkDir = Marshal.StringToCoTaskMemUTF8(workingDir);
             IntPtr nativeShell = Marshal.StringToCoTaskMemUTF8(shellPath);
-            IntPtr[] nativeArgv = new IntPtr[args.Length + 2];
+            int argvLen = args.Length + 2;
+            IntPtr* nativeArgv = (IntPtr*)NativeMemory.Alloc((nuint)argvLen, (nuint)IntPtr.Size);
             nativeArgv[0] = nativeShell;
             for (int i = 0; i < args.Length; i++)
             {
@@ -448,8 +487,9 @@ namespace SpanCoder.Shell
             {
                 pid = forkpty(out masterFd, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             }
-            catch
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
             {
+                SpanCoderDiagnostics.LogWarning($"[PtyHost] Unix forkpty unavailable: {ex.Message}");
                 FreeNativePtyBuffers(nativeWorkDir, nativeArgv, args.Length + 1);
                 return false;
             }
@@ -476,12 +516,27 @@ namespace SpanCoder.Shell
                 {
                     while (!_isDisposed && _unixFd != -1)
                     {
-                        int bytesRead = read(_unixFd, buffer, buffer.Length);
+                        int bytesRead;
+                        fixed (byte* pBuf = buffer)
+                        {
+                            bytesRead = read(_unixFd, pBuf, buffer.Length);
+                        }
                         if (bytesRead <= 0) break;
-                        DataReceived?.Invoke(buffer, bytesRead);
+                        byte[] chunk = buffer.AsSpan(0, bytesRead).ToArray();
+                        DataReceived?.Invoke(chunk, bytesRead);
                     }
                 }
-                catch { }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Unix PTY read loop closed: {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[PtyHost] Unix PTY read loop unexpected error: {ex.Message}");
+                }
                 finally
                 {
                     Exited?.Invoke();
@@ -491,13 +546,14 @@ namespace SpanCoder.Shell
             return true;
         }
 
-        private static void FreeNativePtyBuffers(IntPtr workDir, IntPtr[] argv, int count)
+        private static unsafe void FreeNativePtyBuffers(IntPtr workDir, IntPtr* argv, int count)
         {
             if (workDir != IntPtr.Zero) Marshal.FreeCoTaskMem(workDir);
             for (int i = 0; i < count; i++)
             {
                 if (argv[i] != IntPtr.Zero) Marshal.FreeCoTaskMem(argv[i]);
             }
+            NativeMemory.Free(argv);
         }
 
         #endregion
@@ -539,7 +595,10 @@ namespace SpanCoder.Shell
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or Win32Exception or ObjectDisposedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[PtyHost] Dispose cleanup: {ex.Message}");
+            }
         }
     }
 }

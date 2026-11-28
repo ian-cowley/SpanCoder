@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using SpanCoder.Contracts;
@@ -23,6 +25,7 @@ namespace SpanCoder.App
 
         private readonly string? _remoteHost;
         private readonly int _remotePort;
+        private readonly string? _remoteAuthToken;
         private readonly RemotePathMapper _pathMapper = new(null);
         
         // Local Document Mirrors
@@ -48,11 +51,12 @@ namespace SpanCoder.App
         {
         }
 
-        public IpcEngineConnection(string? remoteHost, int remotePort, string? pathMapping)
+        public IpcEngineConnection(string? remoteHost, int remotePort, string? pathMapping, string? authToken = null)
         {
             _remoteHost = remoteHost;
             _remotePort = remotePort;
             _pathMapper = new RemotePathMapper(pathMapping);
+            _remoteAuthToken = authToken;
         }
 
         public void Start()
@@ -71,7 +75,14 @@ namespace SpanCoder.App
                 if (connectTask.Wait(5000))
                 {
                     _stream = _client.GetStream();
-                    LogHelper.Log("[IpcConnection] Connected to remote engine.");
+                    string remoteToken = !string.IsNullOrWhiteSpace(_remoteAuthToken)
+                        ? _remoteAuthToken
+                        : Environment.GetEnvironmentVariable("SPANCODER_IPC_TOKEN") ?? "";
+                    byte[] authBuf = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + remoteToken.Length * sizeof(char)];
+                    int authLen = BinaryMessageSerializer.WriteAuthHandshake(authBuf, remoteToken);
+                    _stream.Write(authBuf, 0, authLen);
+                    _stream.Flush();
+                    LogHelper.Log("[IpcConnection] Connected and authenticated with remote engine.");
                 }
                 else
                 {
@@ -85,6 +96,9 @@ namespace SpanCoder.App
             _listener.Start();
             int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             LogHelper.Log($"[IpcConnection] Bound TcpListener to port {port}");
+
+            string sessionToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            byte[] expectedTokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(sessionToken));
 
             // 2. Spawn Engine Process
             string arguments;
@@ -100,6 +114,7 @@ namespace SpanCoder.App
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            psi.Environment["SPANCODER_IPC_TOKEN"] = sessionToken;
 
             _engineProcess = Process.Start(psi);
             if (_engineProcess == null)
@@ -119,7 +134,10 @@ namespace SpanCoder.App
                         LogHelper.Log($"[Engine-Out] {line}");
                     }
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[IpcConnection] Engine stdout reader stopped: {ex.Message}");
+                }
             });
             Task.Run(async () =>
             {
@@ -132,22 +150,62 @@ namespace SpanCoder.App
                         LogHelper.Log($"[Engine-Err] {line}");
                     }
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[IpcConnection] Engine stderr reader stopped: {ex.Message}");
+                }
             });
 
-            // 3. Accept incoming TCP connection from the Engine
-            // Set a timeout of 5 seconds for safety
+            // 3. Accept incoming TCP connection from the Engine and verify AuthHandshake
             var acceptTask = _listener.AcceptTcpClientAsync();
             if (acceptTask.Wait(5000))
             {
-                _client = acceptTask.Result;
-                _stream = _client.GetStream();
-                LogHelper.Log("[IpcConnection] Connected to engine process.");
+                var candidate = acceptTask.Result;
+                var candidateStream = candidate.GetStream();
+                try
+                {
+                    candidateStream.ReadTimeout = 2000;
+                    byte[] authHeaderBuf = new byte[BinaryMessageSerializer.HeaderSize];
+                    ReadExactly(candidateStream, authHeaderBuf, 0, authHeaderBuf.Length);
+                    if (!BinaryMessageSerializer.TryParseHeader(authHeaderBuf, out var authHeader) ||
+                        authHeader.Type != MessageTypes.AuthHandshake ||
+                        authHeader.Length < BinaryMessageSerializer.HeaderSize ||
+                        authHeader.Length > 4096)
+                    {
+                        throw new InvalidDataException("Invalid engine auth handshake frame.");
+                    }
+
+                    byte[] authPayload = new byte[authHeader.Length];
+                    Array.Copy(authHeaderBuf, 0, authPayload, 0, authHeaderBuf.Length);
+                    if (authHeader.Length > authHeaderBuf.Length)
+                    {
+                        ReadExactly(candidateStream, authPayload, authHeaderBuf.Length, authHeader.Length - authHeaderBuf.Length);
+                    }
+
+                    string providedToken = BinaryMessageSerializer.ParseAuthHandshake(authPayload);
+                    byte[] providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(providedToken));
+                    if (!CryptographicOperations.FixedTimeEquals(providedHash, expectedTokenHash))
+                    {
+                        throw new UnauthorizedAccessException("Engine process failed IPC token authentication.");
+                    }
+
+                    candidateStream.ReadTimeout = Timeout.Infinite;
+                    _client = candidate;
+                    _stream = candidateStream;
+                    LogHelper.Log("[IpcConnection] Connected and authenticated engine process.");
+                }
+                catch
+                {
+                    candidate.Close();
+                    _listener.Stop();
+                    try { _engineProcess.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
+                    throw;
+                }
             }
             else
             {
                 _listener.Stop();
-                _engineProcess.Kill();
+                try { _engineProcess.Kill(); } catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
                 throw new TimeoutException("Timeout waiting for engine process connection.");
             }
         }
@@ -340,9 +398,15 @@ namespace SpanCoder.App
             }
         }
 
+        private static bool ShouldDispatchMirrorToUiThread()
+        {
+            return Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime
+                && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess();
+        }
+
         private void UpdateLocalMirror(int docId, int offset, int addedLength, int deletedLength, ReadOnlySpan<char> insertedText)
         {
-            if (Avalonia.Application.Current != null && !IsRunningInUnitTest() && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            if (ShouldDispatchMirrorToUiThread())
             {
                 string textStr = insertedText.ToString();
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -401,7 +465,7 @@ namespace SpanCoder.App
 
         private void UpdateLocalMirrorForBatch(int docId, TextEdit[] edits)
         {
-            if (Avalonia.Application.Current != null && !IsRunningInUnitTest() && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            if (ShouldDispatchMirrorToUiThread())
             {
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
@@ -456,7 +520,10 @@ namespace SpanCoder.App
                         _engineProcess.Kill();
                     }
                 }
-                catch { }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[IpcConnection] Kill lingering process skipped: {ex.Message}");
+                }
 
                 // 3. Clear current document mirrors
                 _documentMirrors.Clear();
@@ -550,7 +617,10 @@ namespace SpanCoder.App
             {
                 _engineProcess?.Kill();
             }
-            catch { }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[IpcConnection] SimulateEngineCrash kill skipped: {ex.Message}");
+            }
         }
 
         private string GetEngineExecutable(out string arguments, int port)
@@ -621,7 +691,10 @@ namespace SpanCoder.App
                     _engineProcess.Kill();
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[IpcConnection] Dispose kill skipped: {ex.Message}");
+            }
             
             foreach (var doc in _documentMirrors.Values)
             {
@@ -688,24 +761,5 @@ namespace SpanCoder.App
 
             return message;
         }
-
-        private static readonly bool IsRunningInUnitTestCached = DetermineIfRunningInUnitTest();
-
-        private static bool DetermineIfRunningInUnitTest()
-        {
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                string name = assembly.FullName ?? "";
-                if (name.Contains("test", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("xunit", StringComparison.OrdinalIgnoreCase) || 
-                    name.Contains("nunit", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        private static bool IsRunningInUnitTest() => IsRunningInUnitTestCached;
     }
 }

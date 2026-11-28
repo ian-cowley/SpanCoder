@@ -1,6 +1,9 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using SpanCoder.Contracts;
 
@@ -8,6 +11,10 @@ namespace SpanCoder.Engine
 {
     public class Program
     {
+        private const int MaxIpcMessageBytes = 100 * 1024 * 1024;
+        private const int MaxAuthFrameBytes = 4096;
+        private const int AuthTimeoutMs = 2000;
+
         public static void Main(string[] args)
         {
             SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
@@ -33,6 +40,9 @@ namespace SpanCoder.Engine
 
             int port = 0;
             bool listen = false;
+            IPAddress bindAddress = IPAddress.Loopback;
+            string? cliToken = null;
+
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--listen" || args[i] == "-l")
@@ -42,26 +52,49 @@ namespace SpanCoder.Engine
                 else if ((args[i] == "--port" || args[i] == "-p") && i + 1 < args.Length)
                 {
                     int.TryParse(args[i + 1], out port);
+                    i++;
+                }
+                else if (args[i] == "--bind" && i + 1 < args.Length)
+                {
+                    if (IPAddress.TryParse(args[i + 1], out var parsedIp))
+                    {
+                        bindAddress = parsedIp;
+                    }
+                    i++;
+                }
+                else if (args[i] == "--token" && i + 1 < args.Length)
+                {
+                    cliToken = args[i + 1];
+                    i++;
                 }
             }
 
             if (port == 0)
             {
-                SpanCoderDiagnostics.LogInformation("Usage: SpanCoder.Engine --port <port> [--listen]");
+                SpanCoderDiagnostics.LogInformation("Usage: SpanCoder.Engine --port <port> [--listen] [--bind <ip>] [--token <token>]");
                 return;
             }
 
             if (listen)
             {
-                var listener = new TcpListener(System.Net.IPAddress.Any, port);
+                string effectiveToken = !string.IsNullOrWhiteSpace(cliToken)
+                    ? cliToken
+                    : Environment.GetEnvironmentVariable("SPANCODER_IPC_TOKEN") ?? "";
+                if (string.IsNullOrWhiteSpace(effectiveToken))
+                {
+                    effectiveToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+                }
+                byte[] expectedTokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(effectiveToken));
+
+                var listener = new TcpListener(bindAddress, port);
                 listener.Start();
-                SpanCoderDiagnostics.LogInformation($"[Engine] Listening for connections on port {port}...");
+                SpanCoderDiagnostics.LogInformation($"[Engine] Listening for authenticated connections on {bindAddress}:{port}...");
                 while (true)
                 {
                     try
                     {
                         var client = listener.AcceptTcpClient();
-                        HandleClient(client);
+                        HandleClient(client, requireAuth: true, expectedTokenHash);
                     }
                     catch (Exception ex)
                     {
@@ -78,6 +111,15 @@ namespace SpanCoder.Engine
                 {
                     client = new TcpClient();
                     client.Connect("127.0.0.1", port);
+
+                    string ipcToken = !string.IsNullOrWhiteSpace(cliToken)
+                        ? cliToken
+                        : Environment.GetEnvironmentVariable("SPANCODER_IPC_TOKEN") ?? "";
+                    var stream = client.GetStream();
+                    byte[] authBuf = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + ipcToken.Length * sizeof(char)];
+                    int authLen = BinaryMessageSerializer.WriteAuthHandshake(authBuf, ipcToken);
+                    stream.Write(authBuf, 0, authLen);
+                    stream.Flush();
                 }
                 catch (Exception ex)
                 {
@@ -85,14 +127,63 @@ namespace SpanCoder.Engine
                     return;
                 }
 
-                HandleClient(client);
+                HandleClient(client, requireAuth: false, expectedTokenHash: null);
             }
         }
 
-        private static void HandleClient(TcpClient client)
+        private static void HandleClient(TcpClient client, bool requireAuth, byte[]? expectedTokenHash)
         {
             SpanCoderDiagnostics.LogInformation("[Engine] Client connected. Starting message loop.");
             using var stream = client.GetStream();
+
+            if (requireAuth)
+            {
+                try
+                {
+                    stream.ReadTimeout = AuthTimeoutMs;
+                    byte[] authHeaderBuf = new byte[BinaryMessageSerializer.HeaderSize];
+                    ReadExactly(stream, authHeaderBuf, 0, authHeaderBuf.Length);
+                    if (!BinaryMessageSerializer.TryParseHeader(authHeaderBuf, out var authHeader))
+                    {
+                        throw new InvalidDataException("Failed to parse auth handshake header.");
+                    }
+
+                    if (authHeader.Length < BinaryMessageSerializer.HeaderSize || authHeader.Length > MaxAuthFrameBytes)
+                    {
+                        throw new InvalidDataException($"Invalid handshake frame length: {authHeader.Length}");
+                    }
+
+                    if (authHeader.Type != MessageTypes.AuthHandshake)
+                    {
+                        throw new InvalidDataException($"Expected AuthHandshake message, got type {authHeader.Type}.");
+                    }
+
+                    byte[] authPayload = new byte[authHeader.Length];
+                    Array.Copy(authHeaderBuf, 0, authPayload, 0, authHeaderBuf.Length);
+                    if (authHeader.Length > authHeaderBuf.Length)
+                    {
+                        ReadExactly(stream, authPayload, authHeaderBuf.Length, authHeader.Length - authHeaderBuf.Length);
+                    }
+
+                    string providedToken = BinaryMessageSerializer.ParseAuthHandshake(authPayload);
+                    byte[] providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(providedToken));
+                    if (expectedTokenHash == null || !CryptographicOperations.FixedTimeEquals(providedHash, expectedTokenHash))
+                    {
+                        SpanCoderDiagnostics.LogWarning("[Engine] Rejected unauthenticated IPC client.");
+                        client.Close();
+                        return;
+                    }
+
+                    stream.ReadTimeout = Timeout.Infinite;
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[Engine] Auth handshake failed or invalid frame: {ex.Message}");
+                    client.Close();
+                    return;
+                }
+            }
+
             var engineHost = new EngineHost();
             object socketLock = new object();
 
@@ -130,7 +221,7 @@ namespace SpanCoder.Engine
                     }
 
                     int messageLength = header.Length;
-                    if (messageLength < headerBuffer.Length || messageLength > 100 * 1024 * 1024)
+                    if (messageLength < headerBuffer.Length || messageLength > MaxIpcMessageBytes)
                     {
                         throw new InvalidDataException($"Invalid message length: {messageLength}");
                     }

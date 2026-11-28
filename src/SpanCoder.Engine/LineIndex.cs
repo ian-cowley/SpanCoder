@@ -70,11 +70,7 @@ namespace SpanCoder.Engine
         {
             // 1. Find the index where the offsets should shift and new lines should be inserted
             // Any line start offset > position needs to be shifted by length.
-            int shiftStartIndex = 0;
-            while (shiftStartIndex < _count && _offsets[shiftStartIndex] <= position)
-            {
-                shiftStartIndex++;
-            }
+            int shiftStartIndex = _count > 0 ? Math.Max(0, GetLineIndexFromOffset(position) + 1) : 0;
 
             // 2. Shift existing offsets downstream using SIMD
             if (shiftStartIndex < _count)
@@ -115,42 +111,24 @@ namespace SpanCoder.Engine
 
         public void Delete(long position, long length)
         {
-            // 1. Identify which offsets are deleted (range (position, position + length])
-            int deleteStartIdx = -1;
-            int deleteEndIdx = -1;
+            if (length <= 0)
+                return;
 
-            for (int i = 0; i < _count; i++)
+            // 1. Identify which offsets are deleted (range (position, position + length]) using binary search
+            int firstGreater = _count > 0 ? Math.Max(0, GetLineIndexFromOffset(position) + 1) : 0;
+            int lastLeq = _count > 0 ? GetLineIndexFromOffset(position + length) : -1;
+
+            int shiftStartIndex = firstGreater;
+            if (firstGreater <= lastLeq && firstGreater < _count)
             {
-                long offset = _offsets[i];
-                if (offset > position && offset <= position + length)
-                {
-                    if (deleteStartIdx == -1)
-                        deleteStartIdx = i;
-                    deleteEndIdx = i;
-                }
-            }
+                int deleteStartIdx = firstGreater;
+                int deleteEndIdx = Math.Min(lastLeq, _count - 1);
+                int deletedLinesCount = deleteEndIdx - deleteStartIdx + 1;
+                int remainingStart = deleteEndIdx + 1;
 
-            int deletedLinesCount = 0;
-            int shiftStartIndex = _count;
-
-            if (deleteStartIdx != -1 && deleteEndIdx != -1)
-            {
-                deletedLinesCount = deleteEndIdx - deleteStartIdx + 1;
-                shiftStartIndex = deleteEndIdx + 1;
-
-                // Shift the remaining offsets left to overwrite deleted entries
-                Array.Copy(_offsets, shiftStartIndex, _offsets, deleteStartIdx, _count - shiftStartIndex);
+                Array.Copy(_offsets, remainingStart, _offsets, deleteStartIdx, _count - remainingStart);
                 _count -= deletedLinesCount;
                 shiftStartIndex = deleteStartIdx;
-            }
-            else
-            {
-                // Find where the shift starts if no offsets were deleted
-                shiftStartIndex = 0;
-                while (shiftStartIndex < _count && _offsets[shiftStartIndex] <= position)
-                {
-                    shiftStartIndex++;
-                }
             }
 
             // 2. Shift all subsequent offsets left (upstream) by -length using SIMD

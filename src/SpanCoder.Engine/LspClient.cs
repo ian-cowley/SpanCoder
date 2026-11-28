@@ -1,4 +1,7 @@
 using System;
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -9,6 +12,24 @@ using SpanCoder.Contracts;
 
 namespace SpanCoder.Engine
 {
+    public readonly struct LspContentChange
+    {
+        public int StartLine { get; }
+        public int StartCharacter { get; }
+        public int EndLine { get; }
+        public int EndCharacter { get; }
+        public string NewText { get; }
+
+        public LspContentChange(int startLine, int startCharacter, int endLine, int endCharacter, string newText)
+        {
+            StartLine = startLine;
+            StartCharacter = startCharacter;
+            EndLine = endLine;
+            EndCharacter = endCharacter;
+            NewText = newText ?? "";
+        }
+    }
+
     public class LspClient : IDisposable
     {
         private Process? _process;
@@ -17,7 +38,23 @@ namespace SpanCoder.Engine
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly object _writeLock = new object();
         private int _nextRequestId = 1;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pendingRequests = new();
+        private int _initializeRequestId;
+        private int _textDocumentSyncKind = 1; // 1 = Full, 2 = Incremental
+        private readonly TaskCompletionSource<bool> _initializedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pendingRequests = new();
+        private readonly ConcurrentDictionary<string, int> _documentVersions = new(StringComparer.OrdinalIgnoreCase);
+
+        public bool SupportsIncrementalSync
+        {
+            get
+            {
+                if (!_initializedTcs.Task.IsCompleted)
+                {
+                    _initializedTcs.Task.Wait(250);
+                }
+                return Volatile.Read(ref _textDocumentSyncKind) == 2;
+            }
+        }
 
         private void Log(string message)
         {
@@ -37,11 +74,11 @@ namespace SpanCoder.Engine
             var psi = new ProcessStartInfo
             {
                 FileName = isWindows ? "where" : "which",
-                Arguments = cmd,
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.ArgumentList.Add(cmd);
             try
             {
                 using var p = Process.Start(psi);
@@ -49,7 +86,10 @@ namespace SpanCoder.Engine
                 p.WaitForExit(1000);
                 return p.ExitCode == 0;
             }
-            catch { return false; }
+            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
+            {
+                return false;
+            }
         }
 
         public void Start()
@@ -110,76 +150,163 @@ namespace SpanCoder.Engine
                 Task.Run(() => ReadErrorLoop(_process.StandardError));
 
                 int initId = Interlocked.Increment(ref _nextRequestId);
-                string escapedPath = EscapeJsonString(_workspacePath);
-                string initJson = $"{{\"jsonrpc\":\"2.0\",\"id\":{initId},\"method\":\"initialize\",\"params\":{{\"processId\":{Process.GetCurrentProcess().Id},\"rootPath\":\"{escapedPath}\",\"capabilities\":{{}}}}}}";
-                SendRaw(initJson);
+                _initializeRequestId = initId;
+                byte[] initBytes = SerializeJson(writer =>
+                {
+                    writer.WriteStartObject();
+                    writer.WriteString("jsonrpc", "2.0");
+                    writer.WriteNumber("id", initId);
+                    writer.WriteString("method", "initialize");
+                    writer.WriteStartObject("params");
+                    writer.WriteNumber("processId", Process.GetCurrentProcess().Id);
+                    writer.WriteString("rootPath", _workspacePath);
+                    writer.WriteStartObject("capabilities");
+                    writer.WriteEndObject();
+                    writer.WriteEndObject();
+                    writer.WriteEndObject();
+                });
+                SendRawBytes(initBytes);
             }
             catch (Exception ex)
             {
+                _initializedTcs.TrySetResult(false);
                 Log($"Failed to start LSP process: {ex.ToString()}");
                 SpanCoderDiagnostics.LogError($"[LspClient] Failed to start LSP client: {ex.Message}", ex);
             }
         }
 
-        private static string EscapeJsonString(string value)
+        private static byte[] SerializeJson(Action<Utf8JsonWriter> writeAction)
         {
-            if (string.IsNullOrEmpty(value)) return "";
-
-            var sb = new StringBuilder(value.Length);
-            foreach (char c in value)
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
             {
-                switch (c)
-                {
-                    case '\\': sb.Append("\\\\"); break;
-                    case '"': sb.Append("\\\""); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    default:
-                        if (c < 32)
-                        {
-                            sb.AppendFormat("\\u{0:x4}", (int)c);
-                        }
-                        else
-                        {
-                            sb.Append(c);
-                        }
-                        break;
-                }
+                writeAction(writer);
             }
-            return sb.ToString();
+            return buffer.WrittenSpan.ToArray();
         }
 
         public void NotifyDidOpen(string filePath, string text)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
-            string escapedText = EscapeJsonString(text);
-            string json = $"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\",\"languageId\":\"csharp\",\"version\":1,\"text\":\"{escapedText}\"}}}}}}";
-            SendRaw(json);
+            _documentVersions[uri] = 1;
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteString("method", "textDocument/didOpen");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteString("languageId", "csharp");
+                writer.WriteNumber("version", 1);
+                writer.WriteString("text", text);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
         }
 
         public void NotifyDidChange(string filePath, string text)
         {
+            NotifyDidChange(filePath, text.AsSpan());
+        }
+
+        public void NotifyDidChange(string filePath, ReadOnlySpan<char> text)
+        {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
-            string escapedText = EscapeJsonString(text);
-            string json = $"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\",\"version\":2}},\"contentChanges\":[{{\"text\":\"{escapedText}\"}}]}}}}";
-            SendRaw(json);
+            int version = _documentVersions.AddOrUpdate(uri, 2, (_, v) => v + 1);
+
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteString("method", "textDocument/didChange");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteNumber("version", version);
+                writer.WriteEndObject();
+                writer.WriteStartArray("contentChanges");
+                writer.WriteStartObject();
+                writer.WriteString("text", text);
+                writer.WriteEndObject();
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+            SendRawSpan(buffer.WrittenSpan);
+        }
+
+        public void NotifyDidChangeIncremental(string filePath, ReadOnlySpan<LspContentChange> changes)
+        {
+            if (changes.IsEmpty) return;
+
+            string uri = FilePathToUri(filePath);
+            int version = _documentVersions.AddOrUpdate(uri, 2, (_, v) => v + 1);
+
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteString("method", "textDocument/didChange");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteNumber("version", version);
+                writer.WriteEndObject();
+                writer.WriteStartArray("contentChanges");
+                for (int i = 0; i < changes.Length; i++)
+                {
+                    ref readonly var change = ref changes[i];
+                    writer.WriteStartObject();
+                    writer.WriteStartObject("range");
+                    writer.WriteStartObject("start");
+                    writer.WriteNumber("line", change.StartLine);
+                    writer.WriteNumber("character", change.StartCharacter);
+                    writer.WriteEndObject();
+                    writer.WriteStartObject("end");
+                    writer.WriteNumber("line", change.EndLine);
+                    writer.WriteNumber("character", change.EndCharacter);
+                    writer.WriteEndObject();
+                    writer.WriteEndObject();
+                    writer.WriteString("text", change.NewText);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+            SendRawSpan(buffer.WrittenSpan);
         }
 
         public async Task<AutocompleteItem[]> RequestCompletionAsync(string filePath, int line, int character)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/completion");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteStartObject("position");
+                writer.WriteNumber("line", line);
+                writer.WriteNumber("character", character);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -217,13 +344,28 @@ namespace SpanCoder.Engine
         public async Task<HoverResult?> RequestHoverAsync(string filePath, int line, int character)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/hover");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteStartObject("position");
+                writer.WriteNumber("line", line);
+                writer.WriteNumber("character", character);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -266,13 +408,28 @@ namespace SpanCoder.Engine
         public async Task<(string FilePath, int Line, int Character)?> RequestDefinitionAsync(string filePath, int line, int character)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/definition");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteStartObject("position");
+                writer.WriteNumber("line", line);
+                writer.WriteNumber("character", character);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -312,13 +469,31 @@ namespace SpanCoder.Engine
         public async Task<ReferenceItem[]> RequestReferencesAsync(string filePath, int line, int character)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/references\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}},\"context\":{{\"includeDeclaration\":true}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/references");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteStartObject("position");
+                writer.WriteNumber("line", line);
+                writer.WriteNumber("character", character);
+                writer.WriteEndObject();
+                writer.WriteStartObject("context");
+                writer.WriteBoolean("includeDeclaration", true);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -351,14 +526,29 @@ namespace SpanCoder.Engine
         public async Task<LspTextEdit[]> RequestRenameAsync(string filePath, int line, int character, string newName)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
-            string escapedNewName = EscapeJsonString(newName);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}},\"position\":{{\"line\":{line},\"character\":{character}}},\"newName\":\"{escapedNewName}\"}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/rename");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteStartObject("position");
+                writer.WriteNumber("line", line);
+                writer.WriteNumber("character", character);
+                writer.WriteEndObject();
+                writer.WriteString("newName", newName);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -405,13 +595,24 @@ namespace SpanCoder.Engine
         public async Task<DocumentSymbolItem[]> RequestDocumentSymbolsAsync(string filePath)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/documentSymbol");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -425,7 +626,7 @@ namespace SpanCoder.Engine
                         var el = response[i];
                         string name = el.GetProperty("name").GetString() ?? "";
                         string detail = el.TryGetProperty("detail", out var dEl) ? (dEl.GetString() ?? "") : "";
-                        
+
                         if (el.TryGetProperty("range", out var rangeEl))
                         {
                             var startEl = rangeEl.GetProperty("start");
@@ -456,13 +657,24 @@ namespace SpanCoder.Engine
         public async Task<FoldingRangeItem[]> RequestFoldingRangesAsync(string filePath)
         {
             string uri = FilePathToUri(filePath);
-            string escapedUri = EscapeJsonString(uri);
             int id = Interlocked.Increment(ref _nextRequestId);
             var tcs = new TaskCompletionSource<JsonElement>();
             _pendingRequests[id] = tcs;
 
-            string json = $"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/foldingRange\",\"params\":{{\"textDocument\":{{\"uri\":\"{escapedUri}\"}}}}}}";
-            SendRaw(json);
+            byte[] bytes = SerializeJson(writer =>
+            {
+                writer.WriteStartObject();
+                writer.WriteString("jsonrpc", "2.0");
+                writer.WriteNumber("id", id);
+                writer.WriteString("method", "textDocument/foldingRange");
+                writer.WriteStartObject("params");
+                writer.WriteStartObject("textDocument");
+                writer.WriteString("uri", uri);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            });
+            SendRawBytes(bytes);
 
             try
             {
@@ -511,27 +723,18 @@ namespace SpanCoder.Engine
                 var uri = new Uri(uriString);
                 return uri.LocalPath;
             }
-            catch
+            catch (UriFormatException)
             {
                 return uriString;
             }
         }
 
-        private void SendRaw(string json)
-        {
-            Log($"SendRaw: {json}");
-            if (_process == null)
-            {
-                Log("SendRaw: _process is null!");
-                return;
-            }
-            if (_process.HasExited)
-            {
-                Log("SendRaw: _process has exited!");
-                return;
-            }
+        private void SendRawBytes(byte[] jsonBytes) => SendRawSpan(jsonBytes);
 
-            byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
+        private void SendRawSpan(ReadOnlySpan<byte> jsonBytes)
+        {
+            if (_process == null || _process.HasExited) return;
+
             string headers = $"Content-Length: {jsonBytes.Length}\r\n\r\n";
             byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
 
@@ -541,10 +744,9 @@ namespace SpanCoder.Engine
                 {
                     var stdin = _process.StandardInput.BaseStream;
                     stdin.Write(headerBytes, 0, headerBytes.Length);
-                    stdin.Write(jsonBytes, 0, jsonBytes.Length);
+                    stdin.Write(jsonBytes);
                     stdin.Flush();
                 }
-                Log("SendRaw successfully flushed.");
             }
             catch (Exception ex)
             {
@@ -568,11 +770,9 @@ namespace SpanCoder.Engine
                     }
 
                     string header = Encoding.ASCII.GetString(headerLineBuffer, 0, lineLen);
-                    Log($"ReadLoop: header line: {header.Trim()}");
                     if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     {
                         int contentLength = int.Parse(header.Substring("Content-Length:".Length).Trim());
-                        Log($"ReadLoop: Content-Length parsed: {contentLength}");
 
                         while (true)
                         {
@@ -587,13 +787,11 @@ namespace SpanCoder.Engine
                             int read = stream.Read(body, totalRead, contentLength - totalRead);
                             if (read <= 0)
                             {
-                                Log("ReadLoop: Read returned <= 0, LSP stdout closed.");
                                 throw new IOException("LSP server stdout closed");
                             }
                             totalRead += read;
                         }
 
-                        Log($"ReadLoop: Successfully read body of {contentLength} bytes");
                         ProcessMessage(body);
                     }
                 }
@@ -623,8 +821,6 @@ namespace SpanCoder.Engine
 
         private void ProcessMessage(byte[] body)
         {
-            string bodyStr = Encoding.UTF8.GetString(body);
-            Log($"ProcessMessage: {bodyStr}");
             try
             {
                 using var jsonDoc = JsonDocument.Parse(body);
@@ -658,10 +854,10 @@ namespace SpanCoder.Engine
 
                         list[i] = new DiagnosticItem
                         {
-                            StartOffset = startLine,     // temp: start line
-                            EndOffset = startChar,       // temp: start char
+                            StartOffset = startLine,
+                            EndOffset = startChar,
                             Severity = severity,
-                            Message = $"{endLine}:{endChar}:{message}" // encode end pos and message
+                            Message = $"{endLine}:{endChar}:{message}"
                         };
                     }
 
@@ -670,7 +866,25 @@ namespace SpanCoder.Engine
                 else if (root.TryGetProperty("id", out var idProp))
                 {
                     int id = idProp.GetInt32();
-                    Log($"ProcessMessage: processing response for request ID: {id}");
+                    if (id == _initializeRequestId && root.TryGetProperty("result", out var initResult))
+                    {
+                        if (initResult.TryGetProperty("capabilities", out var capsEl) &&
+                            capsEl.TryGetProperty("textDocumentSync", out var syncEl))
+                        {
+                            if (syncEl.ValueKind == JsonValueKind.Number && syncEl.TryGetInt32(out int kind))
+                            {
+                                Volatile.Write(ref _textDocumentSyncKind, kind);
+                            }
+                            else if (syncEl.ValueKind == JsonValueKind.Object &&
+                                     syncEl.TryGetProperty("change", out var changeEl) &&
+                                     changeEl.TryGetInt32(out int objKind))
+                            {
+                                Volatile.Write(ref _textDocumentSyncKind, objKind);
+                            }
+                        }
+                        _initializedTcs.TrySetResult(true);
+                    }
+
                     if (_pendingRequests.TryRemove(id, out var tcs))
                     {
                         if (root.TryGetProperty("result", out var resultProp))
@@ -702,12 +916,19 @@ namespace SpanCoder.Engine
                     SpanCoderDiagnostics.LogWarning($"[LspClient-Err] {line}");
                 }
             }
-            catch { }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[LspClient] Error stream closed: {ex.Message}");
+            }
         }
 
         public void Dispose()
         {
             _cts.Cancel();
+            _initializedTcs.TrySetResult(false);
             try
             {
                 if (_process != null && !_process.HasExited)
@@ -715,7 +936,10 @@ namespace SpanCoder.Engine
                     _process.Kill();
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[LspClient] Process kill during dispose: {ex.Message}");
+            }
             _process?.Dispose();
         }
     }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace SpanCoder.Contracts
@@ -33,11 +34,13 @@ namespace SpanCoder.Contracts
         public List<CrdtNodeState> Nodes { get; } = new List<CrdtNodeState>();
         private readonly HashSet<(int[] Position, string ClientId)> _pendingDeletes = new(PendingDeleteComparer.Instance);
         private readonly object _lock = new object();
+        private readonly int[] _siteSuffix;
 
         public CrdtDocument(string clientId)
         {
             ClientId = clientId;
             Clock = 0;
+            _siteSuffix = BuildSiteSuffix(clientId);
         }
 
         public void InitializeFromState(List<CrdtNodeState> states)
@@ -84,6 +87,7 @@ namespace SpanCoder.Contracts
                 int visibleCount = 0;
                 CrdtNodeState? leftNode = null;
                 CrdtNodeState? rightNode = null;
+                int rightIndex = -1;
 
                 for (int i = 0; i < Nodes.Count; i++)
                 {
@@ -97,6 +101,7 @@ namespace SpanCoder.Contracts
                         if (visibleCount == visibleOffset)
                         {
                             rightNode = node;
+                            rightIndex = i;
                             break;
                         }
                         visibleCount++;
@@ -108,7 +113,23 @@ namespace SpanCoder.Contracts
                 if (leftNode != null) prevPos = leftNode.Position;
                 if (rightNode != null) nextPos = rightNode.Position;
 
-                int[] newPos = GeneratePositionBetween(prevPos, nextPos);
+                if (prevPos != null && nextPos != null && PositionComparer.Instance.Compare(prevPos, nextPos) >= 0)
+                {
+                    // Defensive fallback when external/legacy messages supply identical raw Position arrays:
+                    // advance nextPos to the first subsequent node with a strictly greater Position (or null).
+                    nextPos = null;
+                    for (int i = rightIndex + 1; i < Nodes.Count; i++)
+                    {
+                        if (PositionComparer.Instance.Compare(prevPos, Nodes[i].Position) < 0)
+                        {
+                            nextPos = Nodes[i].Position;
+                            break;
+                        }
+                    }
+                }
+
+                int[] basePos = GeneratePositionBetween(prevPos, nextPos);
+                int[] newPos = AppendSiteSuffix(basePos, _siteSuffix);
 
                 var newNode = new CrdtNodeState
                 {
@@ -277,6 +298,38 @@ namespace SpanCoder.Contracts
                 }
             }
             return result.ToArray();
+        }
+
+        private static int[] BuildSiteSuffix(string clientId)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(clientId ?? "");
+            if (utf8.Length <= 64)
+            {
+                int[] suffix = new int[1 + utf8.Length];
+                suffix[0] = utf8.Length + 1;
+                for (int i = 0; i < utf8.Length; i++)
+                {
+                    suffix[i + 1] = utf8[i] + 1;
+                }
+                return suffix;
+            }
+
+            byte[] hash = SHA256.HashData(utf8);
+            int[] hashSuffix = new int[17];
+            hashSuffix[0] = Base - 1;
+            for (int i = 0; i < 16; i++)
+            {
+                hashSuffix[i + 1] = hash[i] + 1;
+            }
+            return hashSuffix;
+        }
+
+        private static int[] AppendSiteSuffix(int[] basePos, int[] siteSuffix)
+        {
+            int[] result = new int[basePos.Length + siteSuffix.Length];
+            Array.Copy(basePos, 0, result, 0, basePos.Length);
+            Array.Copy(siteSuffix, 0, result, basePos.Length, siteSuffix.Length);
+            return result;
         }
 
         private void InsertSorted(CrdtNodeState node)

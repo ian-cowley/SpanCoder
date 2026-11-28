@@ -1,0 +1,351 @@
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Linq;
+using SpanCoder.Contracts;
+
+namespace SpanCoder.Shell
+{
+    public partial class TextEditorCanvas
+    {
+        public void UpdateSearchQuery(string query)
+        {
+            if (_searchQuery != query)
+            {
+                _searchQuery = query ?? "";
+                RefreshSearchMatches();
+            }
+        }
+
+        public void ClearSearchMatches()
+        {
+            _searchQuery = "";
+            _searchMatches.Clear();
+            _activeSearchMatchIndex = -1;
+            InvalidateVisual();
+        }
+
+        public void RefreshSearchMatches()
+        {
+            _searchMatches.Clear();
+            if (string.IsNullOrEmpty(_searchQuery) || Document == null)
+            {
+                _activeSearchMatchIndex = -1;
+                InvalidateVisual();
+                return;
+            }
+
+            try
+            {
+                string docText = Document.GetTextRange(0, Document.Length);
+                int idx = 0;
+                while (true)
+                {
+                    idx = docText.IndexOf(_searchQuery, idx, StringComparison.OrdinalIgnoreCase);
+                    if (idx < 0) break;
+                    _searchMatches.Add((idx, idx + _searchQuery.Length));
+                    idx += _searchQuery.Length;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[TextEditorCanvas] Search match refresh failed: {ex.Message}");
+            }
+
+            if (_searchMatches.Count > 0)
+            {
+                int caretOffset = GetCaretAbsoluteOffset();
+                int bestIdx = _searchMatches.FindIndex(m => m.Start >= caretOffset);
+                if (bestIdx < 0) bestIdx = 0;
+                _activeSearchMatchIndex = bestIdx;
+            }
+            else
+            {
+                _activeSearchMatchIndex = -1;
+            }
+            InvalidateVisual();
+        }
+
+        public void FindNextMatch()
+        {
+            if (_searchMatches.Count == 0) return;
+            _activeSearchMatchIndex = (_activeSearchMatchIndex + 1) % _searchMatches.Count;
+            FocusActiveMatch();
+        }
+
+        public void FindPrevMatch()
+        {
+            if (_searchMatches.Count == 0) return;
+            _activeSearchMatchIndex = (_activeSearchMatchIndex - 1 + _searchMatches.Count) % _searchMatches.Count;
+            FocusActiveMatch();
+        }
+
+        private void FocusActiveMatch()
+        {
+            if (_activeSearchMatchIndex < 0 || _activeSearchMatchIndex >= _searchMatches.Count) return;
+            var match = _searchMatches[_activeSearchMatchIndex];
+            MoveCaretToOffset(match.Start);
+            SetSelection(match.Start, match.End);
+            EnsureCaretVisible();
+            InvalidateVisual();
+        }
+
+        public void ReplaceActiveMatch(string replaceText)
+        {
+            if (_activeSearchMatchIndex < 0 || _activeSearchMatchIndex >= _searchMatches.Count) return;
+            var match = _searchMatches[_activeSearchMatchIndex];
+
+            BatchEditReceived?.Invoke(new[]
+            {
+                new TextEdit
+                {
+                    Offset = match.Start,
+                    DeleteLength = match.End - match.Start,
+                    Text = replaceText ?? ""
+                }
+            });
+        }
+
+        public void ReplaceAllMatches(string replaceText)
+        {
+            if (_searchMatches.Count == 0) return;
+
+            var edits = _searchMatches
+                .OrderByDescending(m => m.Start)
+                .Select(m => new TextEdit
+                {
+                    Offset = m.Start,
+                    DeleteLength = m.End - m.Start,
+                    Text = replaceText ?? ""
+                })
+                .ToArray();
+
+            BatchEditReceived?.Invoke(edits);
+        }
+
+        private void UpdateLineStates(int startLineIndex)
+        {
+            if (Document == null) return;
+            int lineCount = Document.GetLineCount();
+
+            while (_lineStates.Count < lineCount)
+            {
+                _lineStates.Add(LineState.Normal);
+            }
+            if (_lineStates.Count > lineCount)
+            {
+                _lineStates.RemoveRange(lineCount, _lineStates.Count - lineCount);
+            }
+
+            LineState currentState = startLineIndex > 0 ? _lineStates[startLineIndex - 1] : LineState.Normal;
+            for (int i = startLineIndex; i < lineCount; i++)
+            {
+                var lineSpan = Document.GetLine(i, out _, out var rented);
+                int renderLen = lineSpan.Length;
+                if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
+                if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
+
+                string extension = System.IO.Path.GetExtension(Document.FilePath ?? "");
+                var nextState = DocumentLexer.ComputeEndState(lineSpan.Slice(0, renderLen), extension, currentState);
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+
+                _lineStates[i] = nextState;
+                currentState = nextState;
+            }
+        }
+
+        public int GetVisibleLineCount()
+        {
+            if (Document == null) return 0;
+            return _visibleLines.Count > 0 ? _visibleLines.Count : Document.GetLineCount();
+        }
+
+        public void SetFoldingRangesFromLsp(FoldingRangeItem[] items)
+        {
+            if (Document == null) return;
+            var oldRanges = _foldingRanges.ToList();
+            _foldingRanges.Clear();
+
+            foreach (var item in items)
+            {
+                _foldingRanges.Add(new FoldingRange
+                {
+                    StartLine = item.StartLine,
+                    EndLine = item.EndLine,
+                    IsFolded = false
+                });
+            }
+
+            RestoreFoldedStates(oldRanges);
+            UpdateFoldingLayout();
+            InvalidateVisual();
+        }
+
+        private void RestoreFoldedStates(List<FoldingRange> oldRanges)
+        {
+            foreach (var newRange in _foldingRanges)
+            {
+                var match = oldRanges.FirstOrDefault(r => r.StartLine == newRange.StartLine);
+                if (match == null)
+                {
+                    string newStartLineText = GetTrimmedLineText(newRange.StartLine);
+                    match = oldRanges.FirstOrDefault(r => Math.Abs(r.StartLine - newRange.StartLine) < 50
+                        && GetTrimmedLineText(r.StartLine) == newStartLineText);
+                }
+
+                if (match != null)
+                {
+                    newRange.IsFolded = match.IsFolded;
+                    oldRanges.Remove(match);
+                }
+            }
+        }
+
+        private void RecomputeFoldingRanges()
+        {
+            if (Document == null) return;
+            int lineCount = Document.GetLineCount();
+
+            var oldRanges = _foldingRanges.ToList();
+            _foldingRanges.Clear();
+
+            var braceStack = new Stack<int>();
+            var regionStack = new Stack<int>();
+
+            string extension = System.IO.Path.GetExtension(Document.FilePath ?? "");
+            LineState lexerState = LineState.Normal;
+
+            for (int i = 0; i < lineCount; i++)
+            {
+                var lineSpan = Document.GetLine(i, out _, out var rented);
+                int len = lineSpan.Length;
+                if (len > 0 && lineSpan[len - 1] == '\n') len--;
+                if (len > 0 && lineSpan[len - 1] == '\r') len--;
+                var cleanSpan = lineSpan.Slice(0, len);
+
+                string lineStr = cleanSpan.ToString().Trim();
+                if (lineStr.StartsWith("#region", StringComparison.OrdinalIgnoreCase))
+                {
+                    regionStack.Push(i);
+                }
+                else if (lineStr.StartsWith("#endregion", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (regionStack.Count > 0)
+                    {
+                        int start = regionStack.Pop();
+                        if (i > start)
+                        {
+                            _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
+                        }
+                    }
+                }
+
+                var lexer = new DocumentLexer(cleanSpan, extension, lexerState);
+                while (lexer.NextToken(out var token, out var nextState))
+                {
+                    lexerState = nextState;
+                    if (token.Type == TokenType.String || token.Type == TokenType.Comment)
+                    {
+                        continue;
+                    }
+
+                    var tokenText = cleanSpan.Slice(token.Start, token.Length);
+                    for (int charIdx = 0; charIdx < tokenText.Length; charIdx++)
+                    {
+                        char c = tokenText[charIdx];
+                        if (c == '{')
+                        {
+                            braceStack.Push(i);
+                        }
+                        else if (c == '}')
+                        {
+                            if (braceStack.Count > 0)
+                            {
+                                int start = braceStack.Pop();
+                                if (i > start)
+                                {
+                                    _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            }
+
+            RestoreFoldedStates(oldRanges);
+        }
+
+        public void UpdateFoldingLayout()
+        {
+            _visibleLines.Clear();
+            if (Document == null)
+            {
+                _docToVisualLine = Array.Empty<int>();
+                LayoutChanged?.Invoke();
+                return;
+            }
+
+            int lineCount = Document.GetLineCount();
+            if (_docToVisualLine.Length < lineCount)
+            {
+                _docToVisualLine = new int[lineCount * 2];
+            }
+
+            for (int i = 0; i < lineCount; i++)
+            {
+                if (IsLineVisible(i))
+                {
+                    _docToVisualLine[i] = _visibleLines.Count;
+                    _visibleLines.Add(i);
+                }
+                else
+                {
+                    int headerLine = FindFoldingHeader(i);
+                    _docToVisualLine[i] = headerLine >= 0 ? _docToVisualLine[headerLine] : 0;
+                }
+            }
+
+            LayoutChanged?.Invoke();
+            InvalidateVisual();
+        }
+
+        private bool IsLineVisible(int lineIndex)
+        {
+            foreach (var r in _foldingRanges)
+            {
+                if (r.IsFolded && lineIndex > r.StartLine && lineIndex <= r.EndLine)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private int FindFoldingHeader(int lineIndex)
+        {
+            int innermostStart = -1;
+            foreach (var r in _foldingRanges)
+            {
+                if (r.IsFolded && lineIndex > r.StartLine && lineIndex <= r.EndLine)
+                {
+                    if (innermostStart == -1 || r.StartLine > innermostStart)
+                    {
+                        innermostStart = r.StartLine;
+                    }
+                }
+            }
+            return innermostStart;
+        }
+
+        private string GetTrimmedLineText(int lineIndex)
+        {
+            if (Document == null || lineIndex < 0 || lineIndex >= Document.GetLineCount()) return "";
+            var span = Document.GetLine(lineIndex, out _, out var rented);
+            string s = span.ToString().Trim();
+            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            return s;
+        }
+    }
+}

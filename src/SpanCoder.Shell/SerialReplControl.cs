@@ -9,6 +9,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
@@ -88,7 +89,7 @@ namespace SpanCoder.Shell
                 FontSize = 12,
                 Padding = new Thickness(12, 4)
             };
-            _connectBtn.Click += (s, e) => ToggleConnection();
+            _connectBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(ToggleConnectionAsync(), nameof(ToggleConnectionAsync));
 
             // Interruption buttons
             _stopBtn = new Button
@@ -174,7 +175,10 @@ namespace SpanCoder.Shell
             {
                 ports.AddRange(SerialPort.GetPortNames());
             }
-            catch { }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed enumerating serial ports: {ex.Message}");
+            }
             _portComboBox.ItemsSource = ports;
             if (selected != null && ports.Contains(selected))
             {
@@ -213,7 +217,7 @@ namespace SpanCoder.Shell
             }
         }
 
-        private async void ToggleConnection()
+        private async Task ToggleConnectionAsync()
         {
             if (_isConnected)
             {
@@ -302,7 +306,10 @@ namespace SpanCoder.Shell
                     _serialPort.Close();
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[SerialRepl] Port close during disconnect: {ex.Message}");
+            }
 
             _serialPort = null;
             _connectBtn.Content = "Connect";
@@ -360,10 +367,20 @@ namespace SpanCoder.Shell
                             await Task.Delay(50);
                         }
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[SerialRepl] Probe on '{port}' failed: {ex.Message}");
+                    }
                     finally
                     {
-                        try { probePort.Close(); } catch { }
+                        try
+                        {
+                            probePort.Close();
+                        }
+                        catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or ObjectDisposedException)
+                        {
+                            SpanCoderDiagnostics.LogDebug($"[SerialRepl] Probe port close: {ex.Message}");
+                        }
                     }
                 }
             }
@@ -387,7 +404,10 @@ namespace SpanCoder.Shell
                         }
                     }
                 }
-                catch (TimeoutException) { }
+                catch (TimeoutException)
+                {
+                    SpanCoderDiagnostics.LogTrace("[SerialRepl] Serial read poll timed out.");
+                }
                 catch (Exception ex)
                 {
                     Dispatcher.UIThread.Post(() =>
@@ -409,7 +429,10 @@ namespace SpanCoder.Shell
                 {
                     _serialPort.Write(text);
                 }
-                catch { }
+                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing text to serial port: {ex.Message}");
+                }
             }
         }
 
@@ -421,7 +444,10 @@ namespace SpanCoder.Shell
                 {
                     _serialPort.Write(bytes, 0, bytes.Length);
                 }
-                catch { }
+                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing bytes to serial port: {ex.Message}");
+                }
             }
         }
 

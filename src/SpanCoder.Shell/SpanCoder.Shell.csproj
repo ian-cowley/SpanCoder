@@ -15,24 +15,24 @@
     <ProjectReference Include="..\..\tools\SpanCoder.SourceGenerators\SpanCoder.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
-  <ItemGroup Condition="Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') and '$(UseLocalProjectReferences)' != 'false'">
-    <ProjectReference Include="..\..\..\Glacier.Grep\src\Glacier.Grep\Glacier.Grep.csproj" />
-    <ProjectReference Include="..\..\..\Glacier.Graphics\src\Glacier.Graphics\Glacier.Graphics.csproj" />
-    <ProjectReference Include="..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj" />
-  </ItemGroup>
-  <ItemGroup Condition="!Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') or '$(UseLocalProjectReferences)' == 'false'">
-    <PackageReference Include="Glacier.Grep" Version="1.1.1" />
-    <PackageReference Include="Glacier.Graphics" Version="1.2.1" />
-    <PackageReference Include="Glacier.Desktop" Version="1.2.1" />
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Glacier.Grep\src\Glacier.Grep\Glacier.Grep.csproj" Condition="Exists('..\..\..\Glacier.Grep\src\Glacier.Grep\Glacier.Grep.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Grep" Condition="!Exists('..\..\..\Glacier.Grep\src\Glacier.Grep\Glacier.Grep.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="..\..\..\Glacier.Graphics\src\Glacier.Graphics\Glacier.Graphics.csproj" Condition="Exists('..\..\..\Glacier.Graphics\src\Glacier.Graphics\Glacier.Graphics.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Graphics" Condition="!Exists('..\..\..\Glacier.Graphics\src\Glacier.Graphics\Glacier.Graphics.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj" Condition="Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Desktop" Condition="!Exists('..\..\..\Glacier.Desktop\src\Glacier.Desktop\Glacier.Desktop.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="11.1.3" />
-    <PackageReference Include="Avalonia.Desktop" Version="11.1.3" />
-    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.1.3" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.1.3" />
-    <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
-    <PackageReference Include="System.IO.Ports" Version="9.0.0" />
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Desktop" />
+    <PackageReference Include="Avalonia.Fonts.Inter" />
+    <PackageReference Include="Avalonia.Themes.Fluent" />
+    <PackageReference Include="Tmds.DBus.Protocol" />
+    <PackageReference Include="System.IO.Ports" />
   </ItemGroup>
 
   <ItemGroup>

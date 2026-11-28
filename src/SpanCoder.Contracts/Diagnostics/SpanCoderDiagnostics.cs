@@ -86,6 +86,43 @@ public static class SpanCoderDiagnostics
             _logger.Log(LogLevel.Critical, message, exception);
         }
     }
+
+    public static void FireAndForget(System.Threading.Tasks.Task task, string operationName)
+    {
+        _ = ObserveAsync(task, operationName);
+    }
+
+    public static void FireAndForget(Func<System.Threading.Tasks.Task> taskFactory, string operationName)
+    {
+        try
+        {
+            _ = ObserveAsync(taskFactory(), operationName);
+        }
+        catch (OperationCanceledException)
+        {
+            LogDebug($"[Async] Operation '{operationName}' canceled.");
+        }
+        catch (Exception ex)
+        {
+            LogError($"[Async] Unhandled exception in '{operationName}': {ex.Message}", ex);
+        }
+    }
+
+    private static async System.Threading.Tasks.Task ObserveAsync(System.Threading.Tasks.Task task, string operationName)
+    {
+        try
+        {
+            await task;
+        }
+        catch (OperationCanceledException)
+        {
+            LogDebug($"[Async] Operation '{operationName}' canceled.");
+        }
+        catch (Exception ex)
+        {
+            LogError($"[Async] Unhandled exception in '{operationName}': {ex.Message}", ex);
+        }
+    }
 }
 
 /// <summary>

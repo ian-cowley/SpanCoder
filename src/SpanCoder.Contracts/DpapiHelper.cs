@@ -6,7 +6,7 @@ using System.Text;
 
 namespace SpanCoder.Contracts
 {
-    public static class DpapiHelper
+    public static partial class DpapiHelper
     {
         #region Windows DPAPI P/Invoke
 
@@ -17,9 +17,9 @@ namespace SpanCoder.Contracts
             public IntPtr pbData;
         }
 
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [LibraryImport("crypt32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CryptProtectData(
+        private static partial bool CryptProtectData(
             ref DATA_BLOB pDataIn,
             string? szDataDescr,
             ref DATA_BLOB pOptionalEntropy,
@@ -28,9 +28,9 @@ namespace SpanCoder.Contracts
             int dwFlags,
             ref DATA_BLOB pDataOut);
 
-        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [LibraryImport("crypt32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CryptUnprotectData(
+        private static partial bool CryptUnprotectData(
             ref DATA_BLOB pDataIn,
             IntPtr ppszDataDescr,
             ref DATA_BLOB pOptionalEntropy,
@@ -39,11 +39,12 @@ namespace SpanCoder.Contracts
             int dwFlags,
             ref DATA_BLOB pDataOut);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr LocalFree(IntPtr hMem);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
 
         #endregion
 
+        private const int CRYPTPROTECT_UI_FORBIDDEN = 0x01;
         private static readonly bool IsWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
         public static string Encrypt(string plainText)
@@ -63,7 +64,7 @@ namespace SpanCoder.Contracts
 
                     try
                     {
-                        if (CryptProtectData(ref dataIn, "SpanCoderKey", ref entropy, IntPtr.Zero, IntPtr.Zero, 0, ref dataOut))
+                        if (CryptProtectData(ref dataIn, "SpanCoderKey", ref entropy, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, ref dataOut))
                         {
                             byte[] cipherBytes = new byte[dataOut.cbData];
                             Marshal.Copy(dataOut.pbData, cipherBytes, 0, dataOut.cbData);
@@ -103,7 +104,7 @@ namespace SpanCoder.Contracts
 
                     try
                     {
-                        if (CryptUnprotectData(ref dataIn, IntPtr.Zero, ref entropy, IntPtr.Zero, IntPtr.Zero, 0, ref dataOut))
+                        if (CryptUnprotectData(ref dataIn, IntPtr.Zero, ref entropy, IntPtr.Zero, IntPtr.Zero, CRYPTPROTECT_UI_FORBIDDEN, ref dataOut))
                         {
                             byte[] plainBytes = new byte[dataOut.cbData];
                             Marshal.Copy(dataOut.pbData, plainBytes, 0, dataOut.cbData);
@@ -116,9 +117,10 @@ namespace SpanCoder.Contracts
                         if (dataOut.pbData != IntPtr.Zero) LocalFree(dataOut.pbData);
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is FormatException or CryptographicException or OutOfMemoryException)
                 {
                     // If it was encrypted with fallback, or decryption failed, attempt fallback decrypt
+                    SpanCoderDiagnostics.LogDebug($"[DpapiHelper] Windows DPAPI decrypt fell back: {ex.Message}");
                 }
             }
 
@@ -170,7 +172,14 @@ namespace SpanCoder.Contracts
                 {
                     if (File.Exists(tempPath))
                     {
-                        try { File.Delete(tempPath); } catch { }
+                        try
+                        {
+                            File.Delete(tempPath);
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[DpapiHelper] Failed cleaning up temp key file '{tempPath}': {ex.Message}");
+                        }
                     }
                     throw;
                 }
@@ -307,8 +316,9 @@ namespace SpanCoder.Contracts
                     return Encoding.UTF8.GetString(ms.ToArray());
                 }
             }
-            catch
+            catch (Exception ex) when (ex is FormatException or CryptographicException)
             {
+                SpanCoderDiagnostics.LogWarning($"[DpapiHelper] Fallback decryption failed: {ex.Message}");
                 return "";
             }
             finally

@@ -39,6 +39,7 @@ namespace SpanCoder.App
                 string? remoteHost = null;
                 int remotePort = 0;
                 string? pathMapping = null;
+                string? authToken = null;
 
                 if (desktop.Args != null)
                 {
@@ -60,6 +61,11 @@ namespace SpanCoder.App
                             pathMapping = desktop.Args[i + 1];
                             i++;
                         }
+                        else if (desktop.Args[i] == "--token" && i + 1 < desktop.Args.Length)
+                        {
+                            authToken = desktop.Args[i + 1];
+                            i++;
+                        }
                     }
                 }
 
@@ -67,7 +73,7 @@ namespace SpanCoder.App
                 IpcEngineConnection ipc;
                 if (!string.IsNullOrEmpty(remoteHost))
                 {
-                    ipc = new IpcEngineConnection(remoteHost, remotePort, pathMapping);
+                    ipc = new IpcEngineConnection(remoteHost, remotePort, pathMapping, authToken);
                 }
                 else
                 {

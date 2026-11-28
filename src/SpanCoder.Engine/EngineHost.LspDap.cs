@@ -26,7 +26,10 @@ namespace SpanCoder.Engine
                     dir = Path.GetDirectoryName(dir);
                 }
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[EngineHost] Workspace probe failed for '{filePath}': {ex.Message}");
+            }
             return Path.GetDirectoryName(filePath) ?? Environment.CurrentDirectory;
         }
 
@@ -81,6 +84,7 @@ namespace SpanCoder.Engine
                 else
                 {
                     // Fallback to mock LSP
+                    SpanCoderDiagnostics.LogWarning($"[EngineHost] External LSP server for '{e}' was not found on PATH; falling back to built-in MockLspServer.");
                     string baseDir = AppDomain.CurrentDomain.BaseDirectory;
                     executable = Path.Combine(baseDir, "SpanCoder.Engine.exe");
                     if (!File.Exists(executable))
@@ -378,10 +382,22 @@ namespace SpanCoder.Engine
                                             MessageReceived?.Invoke(docChangedBuffer);
                                         }
 
-                                        // Notify LSP client of the updated document text
-                                        char[] fullBuf = new char[targetDoc.Length];
-                                        targetDoc.PieceTable.GetText(0, targetDoc.Length, fullBuf);
-                                        GetOrCreateLspClient(targetDoc.FilePath).NotifyDidChange(targetDoc.FilePath, new string(fullBuf));
+                                        // Notify LSP client of the updated document text (incremental when supported)
+                                        var targetLspClient = GetOrCreateLspClient(targetDoc.FilePath);
+                                        if (targetLspClient.SupportsIncrementalSync)
+                                        {
+                                            var renameChanges = new LspContentChange[docEdits.Count];
+                                            for (int i = 0; i < docEdits.Count; i++)
+                                            {
+                                                var ed = docEdits[i];
+                                                renameChanges[i] = new LspContentChange(ed.StartLine, ed.StartCharacter, ed.EndLine, ed.EndCharacter, ed.NewText);
+                                            }
+                                            targetLspClient.NotifyDidChangeIncremental(targetDoc.FilePath, renameChanges);
+                                        }
+                                        else
+                                        {
+                                            NotifyLspFullDocumentPooled(targetLspClient, targetDoc);
+                                        }
                                     }
                                 }
                                 catch (Exception ex)

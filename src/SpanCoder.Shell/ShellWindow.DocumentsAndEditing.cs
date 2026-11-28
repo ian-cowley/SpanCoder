@@ -1,0 +1,1089 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Channels;
+using System.Threading.Tasks;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using Avalonia.Controls.Templates;
+using SpanCoder.Contracts;
+using System.Buffers;
+using Avalonia.Styling;
+using Glacier.Desktop.Windowing;
+
+
+namespace SpanCoder.Shell
+{
+    public partial class ShellWindow : Window
+    {
+
+        public async Task TriggerOpenFileAsync()
+        {
+            try
+            {
+                var files = await this.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = "Open Text File",
+                    AllowMultiple = false,
+                    FileTypeFilter = new[]
+                    {
+                        new FilePickerFileType("Text Files") { Patterns = new[] { "*.txt", "*.log", "*.cs", "*.md", "*.json" } },
+                        new FilePickerFileType("All Files") { Patterns = new[] { "*" } }
+                    }
+                });
+
+                if (files != null && files.Count > 0)
+                {
+                    var filePath = files[0].Path.LocalPath;
+                    Dispatcher.UIThread.Post(() => LoadFile(filePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error opening file: {ex}");
+            }
+        }
+
+        public void LoadFile(string filePath)
+        {
+            OpenFile(filePath);
+        }
+
+        internal void OpenFile(string filePath)
+        {
+            if (_engine == null) return;
+
+            var existing = _openDocuments.FirstOrDefault(d => d.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+            {
+                SwitchToDocument(existing);
+                return;
+            }
+
+            byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4 + filePath.Length * 2];
+            BinaryMessageSerializer.WriteLoadFile(buffer, filePath);
+            _engine.Send(buffer);
+
+            _currentFilePath = filePath;
+            _statusBar.Text = $"Loading {filePath}...";
+            _ = RefreshGitStatusAsync();
+        }
+
+        internal void SwitchToDocument(OpenDocument openDoc)
+        {
+            if (_activeDocument == openDoc)
+            {
+                _activePane.UpdateDocumentView();
+                return;
+            }
+
+            if (_activeDocument != null)
+            {
+                _activeDocument.CaretLine = _canvas.CaretLine;
+                _activeDocument.CaretCol = _canvas.CaretCol;
+                _activeDocument.ScrollX = _canvas.ScrollX;
+                _activeDocument.ScrollY = _canvas.ScrollY;
+            }
+
+            _activeDocument = openDoc;
+            _currentFilePath = openDoc.FilePath;
+            _canvas.Document = openDoc.Document;
+
+            _canvas.ScrollX = openDoc.ScrollX;
+            _canvas.ScrollY = openDoc.ScrollY;
+            _canvas.MoveCaret(openDoc.CaretLine, openDoc.CaretCol);
+
+            RebuildTabsUI();
+            UpdateScrollbars();
+            UpdateStatusBar();
+            UpdateEditMenuState();
+            UpdateInlayHintsAndCodeLens();
+            TriggerHtmlPreviewUpdate();
+            _activePane.UpdateDocumentView();
+        }
+
+        public string GetDocumentText(IDocumentView doc)
+        {
+            if (doc == null) return "";
+            var sb = new System.Text.StringBuilder(doc.Length);
+            int lineCount = doc.GetLineCount();
+            for (int i = 0; i < lineCount; i++)
+            {
+                var lineSpan = doc.GetLine(i, out _, out var rented);
+                sb.Append(lineSpan.ToString());
+                if (rented != null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            }
+            return sb.ToString();
+        }
+
+        public async Task SaveFileAsync()
+        {
+            if (_activeDocument != null && _activeDocument.Document != null)
+            {
+                try
+                {
+                    string text = GetDocumentText(_activeDocument.Document);
+
+                    bool formatOnSave = SettingsManager.Get<bool>("editor.formatOnSave", false);
+                    string ext = System.IO.Path.GetExtension(_activeDocument.FilePath) ?? "";
+                    if (formatOnSave && _extensionManager != null && _formattersByFileExtension.TryGetValue(ext, out var extId))
+                    {
+                        _statusBar.Text = "Formatting document...";
+                        string? formattedText = await _extensionManager.FormatDocumentAsync(extId, _activeDocument.Id, _activeDocument.FilePath, text);
+                        if (formattedText != null && formattedText != text)
+                        {
+                            text = formattedText;
+                            ReplaceDocumentText(_activeDocument.Id, text);
+                        }
+                    }
+
+                    System.IO.File.WriteAllText(_activeDocument.FilePath, text);
+                    _activeDocument.IsDirty = false;
+                    if (_engine != null)
+                    {
+                        byte[] saveMsg = new byte[BinaryMessageSerializer.HeaderSize];
+                        BinaryMessageSerializer.WriteSaveFile(saveMsg, _activeDocument.Id);
+                        _engine.Send(saveMsg);
+                    }
+                    RebuildTabsUI(_activePane);
+                    _statusBar.Text = $"File saved: {_activeDocument.FilePath}";
+                    _ = RefreshGitStatusAsync();
+                    RunLiveUnitTests();
+                }
+                catch (Exception ex)
+                {
+                    _statusBar.Text = $"Failed to save file: {ex.Message}";
+                }
+            }
+        }
+
+        private void ReplaceDocumentText(int docId, string newText)
+        {
+            if (_engine == null) return;
+            var doc = _engine.GetDocument(docId);
+            if (doc == null) return;
+
+            var edits = new[]
+            {
+                new TextEdit { Offset = 0, DeleteLength = doc.Length, Text = newText }
+            };
+
+            byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + sizeof(int) * 3 + newText.Length * sizeof(char)];
+            int len = BinaryMessageSerializer.WriteBatchEditRequest(buffer, docId, edits);
+            byte[] finalBuffer = new byte[len];
+            Array.Copy(buffer, 0, finalBuffer, 0, len);
+            _engine.Send(finalBuffer);
+        }
+
+        public async Task FormatActiveDocumentAsync()
+        {
+            if (_activeDocument != null && _activeDocument.Document != null && _extensionManager != null)
+            {
+                string ext = System.IO.Path.GetExtension(_activeDocument.FilePath) ?? "";
+                if (_formattersByFileExtension.TryGetValue(ext, out var extId))
+                {
+                    _statusBar.Text = "Formatting document...";
+                    string text = GetDocumentText(_activeDocument.Document);
+                    string? formattedText = await _extensionManager.FormatDocumentAsync(extId, _activeDocument.Id, _activeDocument.FilePath, text);
+                    if (formattedText != null)
+                    {
+                        if (formattedText != text)
+                        {
+                            ReplaceDocumentText(_activeDocument.Id, formattedText);
+                            _statusBar.Text = "Document formatted.";
+                        }
+                        else
+                        {
+                            _statusBar.Text = "Document is already formatted.";
+                        }
+                    }
+                    else
+                    {
+                        _statusBar.Text = "Formatting failed or timed out.";
+                    }
+                }
+                else
+                {
+                    _statusBar.Text = $"No formatter registered for extension '{ext}'.";
+                }
+            }
+        }
+
+        private async Task CloseDocumentAsync(OpenDocument docToClose)
+        {
+            if (docToClose.IsDirty)
+            {
+                var dialog = new SaveChangesDialog(new List<string> { System.IO.Path.GetFileName(docToClose.FilePath) });
+                await dialog.ShowDialog(this);
+
+                if (dialog.Result == SaveChangesDialog.DialogResult.Save)
+                {
+                    try
+                    {
+                        string text = GetDocumentText(docToClose.Document);
+                        System.IO.File.WriteAllText(docToClose.FilePath, text);
+                        docToClose.IsDirty = false;
+                        if (_engine != null)
+                        {
+                            byte[] saveMsg = new byte[BinaryMessageSerializer.HeaderSize];
+                            BinaryMessageSerializer.WriteSaveFile(saveMsg, docToClose.Id);
+                            _engine.Send(saveMsg);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _statusBar.Text = $"Failed to save file: {ex.Message}";
+                        return;
+                    }
+                }
+                else if (dialog.Result == SaveChangesDialog.DialogResult.Cancel)
+                {
+                    return;
+                }
+            }
+
+            var pane = _editorPanes.FirstOrDefault(p => p.OpenDocuments.Contains(docToClose));
+            if (pane == null) return;
+
+            pane.OpenDocuments.Remove(docToClose);
+
+            if (pane.OpenDocuments.Count == 0)
+            {
+                if (_editorPanes.Count > 1)
+                {
+                    UnsplitPane(pane);
+                }
+                else
+                {
+                    _activeDocument = null;
+                    _currentFilePath = "Untitled";
+                    _canvas.Document = null;
+                    _canvas.MoveCaret(0, 0);
+                    _canvas.ScrollX = 0;
+                    _canvas.ScrollY = 0;
+                    RebuildTabsUI(pane);
+                    UpdateScrollbars();
+                    UpdateStatusBar();
+                    pane.UpdateDocumentView();
+                }
+            }
+            else
+            {
+                if (pane.ActiveDocument == docToClose)
+                {
+                    var nextDoc = pane.OpenDocuments[^1];
+                    if (_activePane == pane)
+                    {
+                        SwitchToDocument(nextDoc);
+                    }
+                    else
+                    {
+                        pane.ActiveDocument = nextDoc;
+                        RebuildTabsUI(pane);
+                    }
+                }
+                else
+                {
+                    RebuildTabsUI(pane);
+                }
+            }
+
+            UpdateEditMenuState();
+        }
+
+        private void RebuildTabsUI(EditorPane? pane = null)
+        {
+            pane ??= _activePane;
+            if (pane == null) return;
+            
+            pane.TabsContainer.Children.Clear();
+            SpanCoderDiagnostics.LogInformation($"[RebuildTabsUI] pane.OpenDocuments.Count={pane.OpenDocuments.Count}");
+            foreach (var doc in pane.OpenDocuments)
+            {
+                var tabBorder = new Border
+                {
+                    Background = doc == pane.ActiveDocument ? new SolidColorBrush(Color.Parse("#1E1E1E")) : new SolidColorBrush(Color.Parse("#2D2D2D")),
+                    BorderBrush = new SolidColorBrush(Color.Parse("#3D3D3D")),
+                    BorderThickness = new Thickness(1, 1, 1, 0),
+                    Padding = new Thickness(10, 4),
+                    Margin = new Thickness(2, 0)
+                };
+
+                var tabContent = new StackPanel { Orientation = Orientation.Horizontal };
+                string tabName = doc.FilePath.StartsWith("extension://") 
+                    ? "Extension: " + doc.FilePath.Substring("extension://".Length)
+                    : System.IO.Path.GetFileName(doc.FilePath);
+                var nameLabel = new TextBlock
+                {
+                    Text = tabName + (doc.IsDirty ? "*" : ""),
+                    Foreground = doc == pane.ActiveDocument ? Brushes.White : Brushes.Gray,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    FontSize = 12
+                };
+                tabContent.Children.Add(nameLabel);
+
+                var closeButton = new Button
+                {
+                    Content = "Ã—",
+                    Background = Brushes.Transparent,
+                    BorderBrush = Brushes.Transparent,
+                    Foreground = Brushes.Gray,
+                    Padding = new Thickness(4, 0),
+                    Margin = new Thickness(8, 0, 0, 0),
+                    FontSize = 12,
+                    Focusable = false
+                };
+                closeButton.PointerEntered += (s, e) => closeButton.Foreground = Brushes.Red;
+                closeButton.PointerExited += (s, e) => closeButton.Foreground = Brushes.Gray;
+                
+                var localDoc = doc;
+                closeButton.Click += (s, e) =>
+                {
+                    SetActivePane(pane);
+                    SpanCoderDiagnostics.FireAndForget(CloseDocumentAsync(localDoc), nameof(CloseDocumentAsync));
+                };
+                tabContent.Children.Add(closeButton);
+
+                tabBorder.Child = tabContent;
+                
+                tabBorder.PointerPressed += (s, e) =>
+                {
+                    SetActivePane(pane);
+                    SwitchToDocument(localDoc);
+                    e.Handled = true;
+                };
+
+                pane.TabsContainer.Children.Add(tabBorder);
+            }
+        }
+
+        private void RebuildTabsUI()
+        {
+            RebuildTabsUI(_activePane);
+        }
+
+        [Command("File.OpenFolder", "Open Folder", "File", "Ctrl+Shift+O")]
+        [MenuItem("File.OpenFolder", "File/Open Folder", 11)]
+        public static void OpenFolderCommand(ShellWindow window)
+        {
+            SpanCoderDiagnostics.FireAndForget(window.TriggerOpenFolderAsync(), nameof(OpenFolderCommand));
+        }
+
+        public void SetActivePane(EditorPane pane)
+        {
+            if (_activePane == pane) return;
+
+            if (_activePane != null)
+            {
+                _activePane.Border.BorderBrush = Brushes.Transparent;
+            }
+
+            // Move overlays to new active pane
+            if (_autocompleteBorder.Parent is Grid oldAutoGrid) oldAutoGrid.Children.Remove(_autocompleteBorder);
+            if (_hoverBorder.Parent is Grid oldHoverGrid) oldHoverGrid.Children.Remove(_hoverBorder);
+            if (_debugToolbar.Parent is Grid oldDebugGrid) oldDebugGrid.Children.Remove(_debugToolbar);
+
+            _activePane = pane;
+            _activePane.Border.BorderBrush = new SolidColorBrush(Color.Parse("#007ACC"));
+
+            pane.EditorGrid.Children.Add(_autocompleteBorder);
+            pane.EditorGrid.Children.Add(_hoverBorder);
+            pane.EditorGrid.Children.Add(_debugToolbar);
+
+            RebuildTabsUI(pane);
+            pane.UpdateScrollbars();
+            UpdateStatusBar();
+            UpdateEditMenuState();
+            UpdateInlayHintsAndCodeLens();
+        }
+
+        public void SplitActivePane(bool horizontal)
+        {
+            SplitActivePane(horizontal, 0.5);
+        }
+
+        public void SplitActivePane(bool horizontal, double ratio)
+        {
+            if (_editorPanes.Count >= 2)
+            {
+                _statusBar.Text = "Maximum 2 editor panes supported.";
+                return;
+            }
+
+            var newPane = new EditorPane(this);
+            WireCanvasEvents(newPane);
+
+            if (_activePane.ActiveDocument != null)
+            {
+                var originalDoc = _activePane.ActiveDocument;
+                var copiedDoc = new OpenDocument(originalDoc.Id, originalDoc.FilePath, originalDoc.Document)
+                {
+                    CaretLine = originalDoc.CaretLine,
+                    CaretCol = originalDoc.CaretCol,
+                    ScrollX = originalDoc.ScrollX,
+                    ScrollY = originalDoc.ScrollY
+                };
+                newPane.OpenDocuments.Add(copiedDoc);
+                newPane.ActiveDocument = copiedDoc;
+                newPane.Canvas.Document = copiedDoc.Document;
+                newPane.Canvas.MoveCaret(copiedDoc.CaretLine, copiedDoc.CaretCol);
+                newPane.Canvas.ScrollX = copiedDoc.ScrollX;
+                newPane.Canvas.ScrollY = copiedDoc.ScrollY;
+            }
+
+            _editorPanes.Add(newPane);
+            RebuildSplitLayout(horizontal, ratio);
+            SetActivePane(newPane);
+
+            // Update split handles visibility on all panes
+            foreach (var pane in _editorPanes)
+            {
+                pane.UpdateSplitHandlesVisibility();
+            }
+        }
+
+        public void UnsplitPane(EditorPane paneToRemove)
+        {
+            if (_editorPanes.Count < 2) return;
+
+            var remainingPane = _editorPanes.First(p => p != paneToRemove);
+
+            _editorPanes.Remove(paneToRemove);
+
+            // Remove overlays
+            if (_autocompleteBorder.Parent is Grid autoGrid) autoGrid.Children.Remove(_autocompleteBorder);
+            if (_hoverBorder.Parent is Grid hoverGrid) hoverGrid.Children.Remove(_hoverBorder);
+            if (_debugToolbar.Parent is Grid debugGrid) debugGrid.Children.Remove(_debugToolbar);
+
+            _editorSplitContainer.Children.Clear();
+            _editorSplitContainer.RowDefinitions.Clear();
+            _editorSplitContainer.ColumnDefinitions.Clear();
+
+            _editorSplitContainer.Children.Add(remainingPane);
+            Grid.SetRow(remainingPane, 0);
+            Grid.SetColumn(remainingPane, 0);
+            Grid.SetRowSpan(remainingPane, 1);
+            Grid.SetColumnSpan(remainingPane, 1);
+
+            SetActivePane(remainingPane);
+
+            // Update split handles visibility on the remaining pane
+            remainingPane.UpdateSplitHandlesVisibility();
+
+            // Force layout update to restore everything back to normal
+            _editorSplitContainer.InvalidateMeasure();
+            _editorSplitContainer.InvalidateArrange();
+        }
+
+        public void UnsplitActivePane()
+        {
+            UnsplitPane(_activePane);
+        }
+
+        private void RebuildSplitLayout(bool horizontal)
+        {
+            RebuildSplitLayout(horizontal, 0.5);
+        }
+
+        private void RebuildSplitLayout(bool horizontal, double ratio)
+        {
+            _editorSplitContainer.Children.Clear();
+            _editorSplitContainer.RowDefinitions.Clear();
+            _editorSplitContainer.ColumnDefinitions.Clear();
+
+            if (_editorPanes.Count == 1)
+            {
+                _editorSplitContainer.Children.Add(_editorPanes[0]);
+                Grid.SetRow(_editorPanes[0], 0);
+                Grid.SetColumn(_editorPanes[0], 0);
+            }
+            else if (_editorPanes.Count == 2)
+            {
+                var pane1 = _editorPanes[0];
+                var pane2 = _editorPanes[1];
+
+                var splitter = new GridSplitter
+                {
+                    Background = new SolidColorBrush(Color.Parse("#2D2D2D")),
+                };
+
+                // Clamp ratio to a reasonable range
+                ratio = Math.Max(0.1, Math.Min(0.9, ratio));
+
+                if (horizontal)
+                {
+                    _editorSplitContainer.RowDefinitions.Add(new RowDefinition(new GridLength(ratio, GridUnitType.Star)));
+                    _editorSplitContainer.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+                    _editorSplitContainer.RowDefinitions.Add(new RowDefinition(new GridLength(1.0 - ratio, GridUnitType.Star)));
+
+                    splitter.Height = 4;
+                    splitter.HorizontalAlignment = HorizontalAlignment.Stretch;
+                    splitter.ResizeDirection = GridResizeDirection.Rows;
+
+                    _editorSplitContainer.Children.Add(pane1);
+                    Grid.SetRow(pane1, 0);
+
+                    _editorSplitContainer.Children.Add(splitter);
+                    Grid.SetRow(splitter, 1);
+
+                    _editorSplitContainer.Children.Add(pane2);
+                    Grid.SetRow(pane2, 2);
+                }
+                else
+                {
+                    _editorSplitContainer.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(ratio, GridUnitType.Star)));
+                    _editorSplitContainer.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+                    _editorSplitContainer.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1.0 - ratio, GridUnitType.Star)));
+
+                    splitter.Width = 4;
+                    splitter.VerticalAlignment = VerticalAlignment.Stretch;
+                    splitter.ResizeDirection = GridResizeDirection.Columns;
+
+                    _editorSplitContainer.Children.Add(pane1);
+                    Grid.SetColumn(pane1, 0);
+
+                    _editorSplitContainer.Children.Add(splitter);
+                    Grid.SetColumn(splitter, 1);
+
+                    _editorSplitContainer.Children.Add(pane2);
+                    Grid.SetColumn(pane2, 2);
+                }
+            }
+        }
+
+        private void WireCanvasEvents(EditorPane pane)
+        {
+            var canvas = pane.Canvas;
+            int lastBlameLine = -1;
+            IDocumentView? lastBlameDoc = null;
+
+            canvas.TextInputReceived += (offset, text) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
+                BinaryMessageSerializer.WriteInsertText(buffer, canvas.Document.Id, offset, text);
+                _engine.Send(buffer);
+
+                if (_collabClient != null && _collabClient.IsConnected)
+                {
+                    for (int i = 0; i < text.Length; i++)
+                    {
+                        _ = _collabClient.SendInsertAsync(offset + i, text[i]);
+                    }
+                }
+            };
+
+            canvas.TextDeleteReceived += (offset, len) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4];
+                BinaryMessageSerializer.WriteDeleteText(buffer, canvas.Document.Id, offset, len);
+                _engine.Send(buffer);
+
+                if (_collabClient != null && _collabClient.IsConnected)
+                {
+                    for (int i = 0; i < len; i++)
+                    {
+                        _ = _collabClient.SendDeleteAsync(offset);
+                    }
+                }
+            };
+
+            canvas.BatchEditReceived += (edits) =>
+            {
+                LogHelper.Log($"[ShellWindow] canvas.BatchEditReceived: editsCount={edits.Length}");
+                if (canvas.Document == null || _engine == null) return;
+                int textEditsBytes = 0;
+                foreach (var edit in edits)
+                {
+                    textEditsBytes += sizeof(int) * 3;
+                    if (edit.Text != null)
+                    {
+                        textEditsBytes += edit.Text.Length * sizeof(char);
+                    }
+                }
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + textEditsBytes];
+                int len = BinaryMessageSerializer.WriteBatchEditRequest(buffer, canvas.Document.Id, edits);
+                byte[] finalBuffer = new byte[len];
+                Array.Copy(buffer, 0, finalBuffer, 0, len);
+                LogHelper.Log($"[ShellWindow] canvas.BatchEditReceived: Sending BatchEditRequest ({finalBuffer.Length} bytes) to engine");
+                _engine.Send(finalBuffer);
+            };
+
+            canvas.CaretMoved += () =>
+            {
+                UpdateStatusBar();
+                if (_collabClient != null && _collabClient.IsConnected && canvas.Document != null)
+                {
+                    SpanCoderDiagnostics.FireAndForget(
+                        _collabClient.SendCursorAsync(canvas.CaretLine, canvas.CaretCol, canvas.SelectionStartOffset, canvas.SelectionEndOffset),
+                        "SendCollabCursor");
+                }
+
+                // Inline Git Blame
+                if (_gitProvider == null) return;
+
+                if (canvas.Document == null || string.IsNullOrEmpty(canvas.Document.FilePath))
+                {
+                    canvas.ActiveLineGitBlame = null;
+                    lastBlameDoc = null;
+                    return;
+                }
+
+                int currentLine = canvas.CaretLine;
+                var currentDoc = canvas.Document;
+                if (currentLine == lastBlameLine && currentDoc == lastBlameDoc) return;
+                lastBlameLine = currentLine;
+                lastBlameDoc = currentDoc;
+
+                canvas.ActiveLineGitBlame = null;
+
+                SpanCoderDiagnostics.FireAndForget(async () =>
+                {
+                    try
+                    {
+                        string? blameText = await _gitProvider.GetLineBlameAsync(currentDoc.FilePath, currentLine + 1);
+                        if (canvas.CaretLine == currentLine && canvas.Document == currentDoc)
+                        {
+                            canvas.ActiveLineGitBlame = blameText;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[ShellWindow] Git blame failed: {ex.Message}");
+                        if (canvas.CaretLine == currentLine && canvas.Document == currentDoc)
+                        {
+                            canvas.ActiveLineGitBlame = null;
+                        }
+                    }
+                }, "CaretMovedGitBlame");
+            };
+
+            canvas.VimModeChanged += UpdateStatusBar;
+
+            canvas.AutocompleteRequested += (offset) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize];
+                BinaryMessageSerializer.WriteAutocompleteRequest(buffer, canvas.Document.Id, offset);
+                _engine.Send(buffer);
+            };
+
+            canvas.HoverRequested += (offset, x, y) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                _lastHoverMouseX = x;
+                _lastHoverMouseY = y;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize];
+                BinaryMessageSerializer.WriteHoverRequest(buffer, canvas.Document.Id, offset);
+                _engine.Send(buffer);
+            };
+
+            canvas.GotoDefinitionRequested += (offset) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize];
+                BinaryMessageSerializer.WriteGotoDefinitionRequest(buffer, canvas.Document.Id, offset);
+                _engine.Send(buffer);
+            };
+
+            canvas.FindReferencesRequested += (offset) =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize];
+                BinaryMessageSerializer.WriteFindReferencesRequest(buffer, canvas.Document.Id, offset);
+                _engine.Send(buffer);
+            };
+
+            canvas.RenameRequested += (offset) => SpanCoderDiagnostics.FireAndForget(async () =>
+            {
+                if (canvas.Document == null || _engine == null) return;
+                string word = GetWordAtCaret();
+                if (string.IsNullOrEmpty(word)) return;
+
+                var dialog = new RenameDialog(word);
+                await dialog.ShowDialog(this);
+                if (!string.IsNullOrEmpty(dialog.Result) && dialog.Result != word)
+                {
+                    byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4 + dialog.Result.Length * 2];
+                    BinaryMessageSerializer.WriteRenameRequest(buffer, canvas.Document.Id, offset, dialog.Result);
+                    _engine.Send(buffer);
+                }
+            }, "CanvasRenameRequested");
+
+            canvas.MouseMovedOrLeft += HideHover;
+
+            canvas.BreakpointsChanged += (bps) =>
+            {
+                _debugBreakpointsList.ItemsSource = bps.Select(bp => $"Line {bp}").ToList();
+                if (_isDebugging)
+                {
+                    SendBreakpointsToEngine();
+                }
+            };
+
+            canvas.AutocompleteUpRequested += OnAutocompleteUp;
+            canvas.AutocompleteDownRequested += OnAutocompleteDown;
+            canvas.AutocompleteCommitRequested += OnAutocompleteCommit;
+            canvas.AutocompleteCancelRequested += HideAutocomplete;
+
+            canvas.CutRequested += () => SpanCoderDiagnostics.FireAndForget(ExecuteCutAsync(), nameof(ExecuteCutAsync));
+            canvas.CopyRequested += () => SpanCoderDiagnostics.FireAndForget(ExecuteCopyAsync(), nameof(ExecuteCopyAsync));
+            canvas.PasteRequested += () => SpanCoderDiagnostics.FireAndForget(ExecutePasteAsync(), nameof(ExecutePasteAsync));
+            canvas.ExtensionContextMenuItemClicked += OnCommandInvoked;
+
+            foreach (var item in _extensionContextMenuItems)
+            {
+                canvas.ExtensionContextMenuItems.Add(item);
+            }
+        }
+
+        [Command("File.OpenSolution", "Open Solution", "File", "Ctrl+Shift+L")]
+        [MenuItem("File.OpenSolution", "File/Open Solution", 12)]
+        public static void OpenSolutionCommand(ShellWindow window)
+        {
+            SpanCoderDiagnostics.FireAndForget(window.TriggerOpenSolutionAsync(), nameof(OpenSolutionCommand));
+        }
+
+        public async Task TriggerOpenSolutionAsync()
+        {
+            try
+            {
+                var files = await this.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+                {
+                    Title = "Open Solution",
+                    AllowMultiple = false,
+                    FileTypeFilter = new[]
+                    {
+                        new FilePickerFileType("Visual Studio Solutions") { Patterns = new[] { "*.slnx", "*.sln" } },
+                        new FilePickerFileType("All Files") { Patterns = new[] { "*" } }
+                    }
+                });
+
+                if (files != null && files.Count > 0)
+                {
+                    var filePath = files[0].Path.LocalPath;
+                    Dispatcher.UIThread.Post(() => _fileTree.SetRootPath(filePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error opening solution: {ex}");
+            }
+        }
+
+        public async Task TriggerOpenFolderAsync()
+        {
+            try
+            {
+                var folders = await this.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+                {
+                    Title = "Open Workspace Folder",
+                    AllowMultiple = false
+                });
+
+                if (folders != null && folders.Count > 0)
+                {
+                    var folderPath = folders[0].Path.LocalPath;
+                    Dispatcher.UIThread.Post(() => _fileTree.SetRootPath(folderPath));
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error opening folder: {ex}");
+            }
+        }
+
+
+        [Command("Edit.Cut", "Cut", "Edit", "Ctrl+X")]
+        [MenuItem("Edit.Cut", "Edit/Cut", 10)]
+        public static void CutCommand(ShellWindow window)
+        {
+            SpanCoderDiagnostics.FireAndForget(window.ExecuteCutAsync(), nameof(CutCommand));
+        }
+
+        [Command("Edit.Copy", "Copy", "Edit", "Ctrl+C")]
+        [MenuItem("Edit.Copy", "Edit/Copy", 20)]
+        public static void CopyCommand(ShellWindow window)
+        {
+            SpanCoderDiagnostics.FireAndForget(window.ExecuteCopyAsync(), nameof(CopyCommand));
+        }
+
+        [Command("Edit.Paste", "Paste", "Edit", "Ctrl+V")]
+        [MenuItem("Edit.Paste", "Edit/Paste", 30)]
+        public static void PasteCommand(ShellWindow window)
+        {
+            SpanCoderDiagnostics.FireAndForget(window.ExecutePasteAsync(), nameof(PasteCommand));
+        }
+
+        [Command("Edit.Find", "Quick Find", "Edit", "Ctrl+F")]
+        [MenuItem("Edit.Find", "Edit/Find and Replace/Quick Find", 60)]
+        public static void FindCommand(ShellWindow window)
+        {
+            window._activePane.ShowFindReplace(showReplace: false);
+        }
+
+        [Command("Edit.Replace", "Quick Replace", "Edit", "Ctrl+H")]
+        [MenuItem("Edit.Replace", "Edit/Find and Replace/Quick Replace", 70)]
+        public static void ReplaceCommand(ShellWindow window)
+        {
+            window._activePane.ShowFindReplace(showReplace: true);
+        }
+
+        [Command("Edit.FindInFiles", "Find in Files", "Edit", "Ctrl+Shift+F")]
+        [MenuItem("Edit.FindInFiles", "Edit/Find and Replace/Find in Files", 71)]
+        public static void FindInFilesCommand(ShellWindow window)
+        {
+            window.ShowFindReplaceFilesWindow(showReplace: false);
+        }
+
+        [Command("Edit.ReplaceInFiles", "Replace in Files", "Edit", "Ctrl+Shift+H")]
+        [MenuItem("Edit.ReplaceInFiles", "Edit/Find and Replace/Replace in Files", 72)]
+        public static void ReplaceInFilesCommand(ShellWindow window)
+        {
+            window.ShowFindReplaceFilesWindow(showReplace: true);
+        }
+
+        public void ShowFindReplaceFilesWindow(bool showReplace)
+        {
+            if (_findReplaceFilesWindow == null)
+            {
+                _findReplaceFilesWindow = new FindReplaceFilesWindow(this, showReplace);
+                _findReplaceFilesWindow.Closed += (s, e) => _findReplaceFilesWindow = null;
+                _findReplaceFilesWindow.Show(this);
+            }
+            else
+            {
+                _findReplaceFilesWindow.FocusSearch(selectedText(this), showReplace);
+                _findReplaceFilesWindow.Activate();
+            }
+        }
+
+        public void DisplayWorkspaceSearchResults(string query, List<Glacier.Grep.SearchResult> results)
+        {
+            _findResultsPanel.DisplayResults(query, results, WorkspaceRootPath ?? "");
+            _bottomTabControl.SelectedItem = _findResultsTab;
+        }
+
+        private static string? selectedText(ShellWindow window)
+        {
+            string sel = window._canvas.GetSelectedText(out _, out _);
+            return (string.IsNullOrEmpty(sel) || sel.Contains('\n') || sel.Contains('\r')) ? null : sel;
+        }
+
+        public void ReplaceWorkspaceMatches(string findText, string replaceText, bool caseSensitive)
+        {
+            string? wsPath = WorkspaceRootPath;
+            if (string.IsNullOrEmpty(wsPath)) return;
+
+            string scanRoot = wsPath;
+            if (File.Exists(wsPath))
+            {
+                scanRoot = Path.GetDirectoryName(wsPath) ?? wsPath;
+            }
+
+            try
+            {
+                var searchEngine = new Glacier.Grep.SearchEngine(scanRoot);
+                var results = searchEngine.SearchAsync(findText, caseSensitive: caseSensitive)
+                    .GetAwaiter().GetResult();
+
+                var fileGroups = results.GroupBy(r => Path.GetFullPath(Path.Combine(scanRoot, r.FilePath)));
+
+                foreach (var group in fileGroups)
+                {
+                    string fullPath = group.Key;
+                    var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => string.Equals(d.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))).ToList();
+
+                    if (panesWithDoc.Count > 0)
+                    {
+                        foreach (var pane in panesWithDoc)
+                        {
+                            pane.Canvas.ReplaceAllMatches(replaceText);
+                        }
+                    }
+                    else
+                    {
+                        if (File.Exists(fullPath))
+                        {
+                            string content = File.ReadAllText(fullPath);
+                            string newContent;
+                            if (caseSensitive)
+                            {
+                                newContent = content.Replace(findText, replaceText);
+                            }
+                            else
+                            {
+                                string escapedFind = System.Text.RegularExpressions.Regex.Escape(findText);
+                                newContent = System.Text.RegularExpressions.Regex.Replace(content, escapedFind, replaceText, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                            }
+                            File.WriteAllText(fullPath, newContent, System.Text.Encoding.UTF8);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogError($"[ShellWindow] ReplaceWorkspaceMatches error: {ex.Message}");
+            }
+        }
+
+        public async Task ExecuteCutAsync()
+        {
+            if (_canvas.Document == null || _engine == null) return;
+            if (_canvas.VimEnabled && _canvas.VimMode == VimMode.Normal) return;
+            var clipboard = Clipboard;
+            if (clipboard == null) return;
+            string text = _canvas.GetSelectedText(out int start, out int len);
+            if (len > 0)
+            {
+                try
+                {
+                    await clipboard.SetTextAsync(text);
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[ShellWindow] Cut Clipboard error: {ex.Message}");
+                }
+
+                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4];
+                BinaryMessageSerializer.WriteDeleteText(buffer, _canvas.Document.Id, start, len);
+                _engine.Send(buffer);
+            }
+        }
+
+        public async Task ExecuteCopyAsync()
+        {
+            if (_canvas.Document == null) return;
+            var clipboard = Clipboard;
+            if (clipboard == null) return;
+            string text = _canvas.GetSelectedText(out int start, out int len);
+            if (len > 0)
+            {
+                try
+                {
+                    await clipboard.SetTextAsync(text);
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[ShellWindow] Copy Clipboard error: {ex.Message}");
+                }
+            }
+        }
+
+        public async Task ExecutePasteAsync()
+        {
+            if (_canvas.Document == null || _engine == null) return;
+            if (_canvas.VimEnabled && _canvas.VimMode == VimMode.Normal) return;
+            var clipboard = Clipboard;
+            if (clipboard == null) return;
+            try
+            {
+                string? text = await clipboard.GetTextAsync();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    bool hasSel = _canvas.HasSelection(out int start, out int len);
+                    if (hasSel)
+                    {
+                        byte[] delBuf = new byte[BinaryMessageSerializer.HeaderSize + 4];
+                        BinaryMessageSerializer.WriteDeleteText(delBuf, _canvas.Document.Id, start, len);
+                        _engine.Send(delBuf);
+                        
+                        byte[] insBuf = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
+                        BinaryMessageSerializer.WriteInsertText(insBuf, _canvas.Document.Id, start, text);
+                        _engine.Send(insBuf);
+                    }
+                    else
+                    {
+                        int offset = _canvas.GetCaretAbsoluteOffset();
+                        byte[] insBuf = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
+                        BinaryMessageSerializer.WriteInsertText(insBuf, _canvas.Document.Id, offset, text);
+                        _engine.Send(insBuf);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogError($"[ShellWindow] Paste Clipboard error: {ex.Message}");
+            }
+        }
+
+        private void UpdateEditMenuState()
+        {
+            if (_mainMenu == null) return;
+            var editMenu = _mainMenu.Items.OfType<MenuItem>().FirstOrDefault(x => (x.Header as string) == "Edit");
+            if (editMenu == null) return;
+
+            bool hasActiveDoc = _activeDocument != null;
+
+            var cutItem = editMenu.Items.OfType<MenuItem>().FirstOrDefault(x => (x.Header as string) == "Cut");
+            var copyItem = editMenu.Items.OfType<MenuItem>().FirstOrDefault(x => (x.Header as string) == "Copy");
+            var pasteItem = editMenu.Items.OfType<MenuItem>().FirstOrDefault(x => (x.Header as string) == "Paste");
+
+            if (cutItem != null) cutItem.IsEnabled = hasActiveDoc;
+            if (copyItem != null) copyItem.IsEnabled = hasActiveDoc;
+            if (pasteItem != null) pasteItem.IsEnabled = hasActiveDoc;
+        }
+        [Command("Edit.ToggleLineComment", "Toggle Line Comment", "Edit", "Ctrl+/")]
+        [MenuItem("Edit.ToggleLineComment", "Edit/Comments/Toggle Line Comment", 40)]
+        public static void ToggleLineCommentCommand(ShellWindow window)
+        {
+            window.ExecuteToggleLineComment();
+        }
+
+        [Command("Edit.ToggleBlockComment", "Toggle Block Comment", "Edit", "Ctrl+Shift+/")]
+        [MenuItem("Edit.ToggleBlockComment", "Edit/Comments/Toggle Block Comment", 50)]
+        public static void ToggleBlockCommentCommand(ShellWindow window)
+        {
+            window.ExecuteToggleBlockComment();
+        }
+
+        public void ExecuteToggleLineComment()
+        {
+            if (_canvas.Document == null || _engine == null) return;
+            CommentHelper.ToggleLineComment(_canvas, _engine, _canvas.Document.FilePath);
+        }
+
+        public void ExecuteToggleBlockComment()
+        {
+            if (_canvas.Document == null || _engine == null) return;
+            CommentHelper.ToggleBlockComment(_canvas, _engine, _canvas.Document.FilePath);
+        }
+
+        public class OpenDocument
+        {
+            public int Id { get; }
+            public string FilePath { get; set; }
+            public IDocumentView Document { get; set; }
+            public int CaretLine { get; set; }
+            public int CaretCol { get; set; }
+            public double ScrollX { get; set; }
+            public double ScrollY { get; set; }
+            public bool IsDirty { get; set; }
+
+            public OpenDocument(int id, string filePath, IDocumentView doc)
+            {
+                Id = id;
+                FilePath = filePath;
+                Document = doc;
+            }
+        }
+
+        public class MarketplaceExtension
+        {
+            public string Id { get; set; } = "";
+            public string Name { get; set; } = "";
+            public string Description { get; set; } = "";
+            public string ManifestJson { get; set; } = "";
+            public bool IsInstalled { get; set; }
+        }
+    }
+}

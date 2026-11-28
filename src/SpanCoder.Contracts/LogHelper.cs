@@ -21,7 +21,10 @@ namespace SpanCoder.Contracts
                 if (File.Exists(LogPath)) File.Delete(LogPath);
                 if (File.Exists(CurrentDirLogPath)) File.Delete(CurrentDirLogPath);
             }
-            catch { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Debug.WriteLine($"[LogHelper] Failed deleting old log: {ex.Message}");
+            }
 
             Log($"[LogHelper] Logger initialized.");
             Log($"[LogHelper] Writing base log to: {LogPath}");
@@ -46,7 +49,10 @@ namespace SpanCoder.Contracts
                         File.AppendAllText(CurrentDirLogPath, logLine);
                     }
                 }
-                catch { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[LogHelper] Failed writing log: {ex.Message}");
+                }
             }
         }
     }

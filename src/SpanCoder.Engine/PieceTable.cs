@@ -71,7 +71,7 @@ namespace SpanCoder.Engine
 
             var newPiece = new Piece(PieceSource.Added, addedStart, text.Length);
 
-            // 2. Locate and split the existing piece at the insertion point
+            // 2. Locate and split/coalesce the existing piece at the insertion point
             if (_pieces.Count == 0)
             {
                 _pieces.Add(newPiece);
@@ -82,7 +82,15 @@ namespace SpanCoder.Engine
             }
             else if (position == _totalLength)
             {
-                _pieces.Add(newPiece);
+                var last = _pieces[_pieces.Count - 1];
+                if (last.Source == PieceSource.Added && last.Start + last.Length == addedStart)
+                {
+                    _pieces[_pieces.Count - 1] = new Piece(PieceSource.Added, last.Start, last.Length + text.Length);
+                }
+                else
+                {
+                    _pieces.Add(newPiece);
+                }
             }
             else
             {
@@ -95,6 +103,15 @@ namespace SpanCoder.Engine
                         int relativeOffset = position - currentOffset;
                         if (relativeOffset == 0)
                         {
+                            if (i > 0)
+                            {
+                                var prev = _pieces[i - 1];
+                                if (prev.Source == PieceSource.Added && prev.Start + prev.Length == addedStart)
+                                {
+                                    _pieces[i - 1] = new Piece(PieceSource.Added, prev.Start, prev.Length + text.Length);
+                                    break;
+                                }
+                            }
                             _pieces.Insert(i, newPiece);
                         }
                         else

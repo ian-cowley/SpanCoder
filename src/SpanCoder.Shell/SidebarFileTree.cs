@@ -9,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
@@ -517,15 +518,15 @@ namespace SpanCoder.Shell
             var menu = new ContextMenu();
 
             var buildItem = new MenuItem { Header = "Build" };
-            buildItem.Click += async (s, e) => await HandleBuildSolution(solutionPath, "");
+            buildItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleBuildSolution(solutionPath, ""), nameof(HandleBuildSolution));
             menu.Items.Add(buildItem);
 
             var rebuildItem = new MenuItem { Header = "Rebuild" };
-            rebuildItem.Click += async (s, e) => await HandleBuildSolution(solutionPath, "--no-incremental");
+            rebuildItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleBuildSolution(solutionPath, "--no-incremental"), nameof(HandleBuildSolution));
             menu.Items.Add(rebuildItem);
 
             var cleanItem = new MenuItem { Header = "Clean" };
-            cleanItem.Click += async (s, e) => await HandleCleanSolution(solutionPath);
+            cleanItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleCleanSolution(solutionPath), nameof(HandleCleanSolution));
             menu.Items.Add(cleanItem);
 
             menu.Items.Add(new Separator());
@@ -541,9 +542,9 @@ namespace SpanCoder.Shell
             addMenu.Items.Add(existingProjectItem);
             addMenu.Items.Add(solutionFolderItem);
 
-            newProjectItem.Click += async (s, e) => await HandleAddNewProject(solutionPath, targetFolder);
-            existingProjectItem.Click += async (s, e) => await HandleAddExistingProject(solutionPath, targetFolder);
-            solutionFolderItem.Click += async (s, e) => await HandleAddSolutionFolder(solutionPath, targetFolder);
+            newProjectItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleAddNewProject(solutionPath, targetFolder), nameof(HandleAddNewProject));
+            existingProjectItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleAddExistingProject(solutionPath, targetFolder), nameof(HandleAddExistingProject));
+            solutionFolderItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleAddSolutionFolder(solutionPath, targetFolder), nameof(HandleAddSolutionFolder));
 
             return menu;
         }
@@ -909,15 +910,15 @@ namespace SpanCoder.Shell
             var menu = new ContextMenu();
 
             var buildItem = new MenuItem { Header = "Build" };
-            buildItem.Click += async (s, e) => await HandleBuildProject(projectPath, "");
+            buildItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleBuildProject(projectPath, ""), nameof(HandleBuildProject));
             menu.Items.Add(buildItem);
 
             var rebuildItem = new MenuItem { Header = "Rebuild" };
-            rebuildItem.Click += async (s, e) => await HandleBuildProject(projectPath, "--no-incremental");
+            rebuildItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleBuildProject(projectPath, "--no-incremental"), nameof(HandleBuildProject));
             menu.Items.Add(rebuildItem);
 
             var cleanItem = new MenuItem { Header = "Clean" };
-            cleanItem.Click += async (s, e) => await HandleCleanProject(projectPath);
+            cleanItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleCleanProject(projectPath), nameof(HandleCleanProject));
             menu.Items.Add(cleanItem);
 
             menu.Items.Add(new Separator());
@@ -926,25 +927,25 @@ namespace SpanCoder.Shell
             menu.Items.Add(addMenu);
 
             var newItem = new MenuItem { Header = "New Item..." };
-            newItem.Click += async (s, e) => await HandleProjectAddNewItem(Path.GetDirectoryName(projectPath) ?? "");
+            newItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddNewItem(Path.GetDirectoryName(projectPath) ?? ""), nameof(HandleProjectAddNewItem));
             addMenu.Items.Add(newItem);
 
             var existingItem = new MenuItem { Header = "Existing Item..." };
-            existingItem.Click += async (s, e) => await HandleProjectAddExistingItem(Path.GetDirectoryName(projectPath) ?? "");
+            existingItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddExistingItem(Path.GetDirectoryName(projectPath) ?? ""), nameof(HandleProjectAddExistingItem));
             addMenu.Items.Add(existingItem);
 
             var newFolderItem = new MenuItem { Header = "New Folder..." };
-            newFolderItem.Click += async (s, e) => await HandleProjectAddNewFolder(Path.GetDirectoryName(projectPath) ?? "");
+            newFolderItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddNewFolder(Path.GetDirectoryName(projectPath) ?? ""), nameof(HandleProjectAddNewFolder));
             addMenu.Items.Add(newFolderItem);
 
             var classItem = new MenuItem { Header = "Class..." };
-            classItem.Click += async (s, e) => await HandleProjectAddClass(projectPath, Path.GetDirectoryName(projectPath) ?? "");
+            classItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddClass(projectPath, Path.GetDirectoryName(projectPath) ?? ""), nameof(HandleProjectAddClass));
             addMenu.Items.Add(classItem);
 
             menu.Items.Add(new Separator());
 
             var nugetItem = new MenuItem { Header = "Manage NuGet Packages..." };
-            nugetItem.Click += async (s, e) => await HandleManageNuGet(projectPath);
+            nugetItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleManageNuGet(projectPath), nameof(HandleManageNuGet));
             menu.Items.Add(nugetItem);
 
             return menu;
@@ -958,19 +959,19 @@ namespace SpanCoder.Shell
             menu.Items.Add(addMenu);
 
             var newItem = new MenuItem { Header = "New Item..." };
-            newItem.Click += async (s, e) => await HandleProjectAddNewItem(folderPath);
+            newItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddNewItem(folderPath), nameof(HandleProjectAddNewItem));
             addMenu.Items.Add(newItem);
 
             var existingItem = new MenuItem { Header = "Existing Item..." };
-            existingItem.Click += async (s, e) => await HandleProjectAddExistingItem(folderPath);
+            existingItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddExistingItem(folderPath), nameof(HandleProjectAddExistingItem));
             addMenu.Items.Add(existingItem);
 
             var newFolderItem = new MenuItem { Header = "New Folder..." };
-            newFolderItem.Click += async (s, e) => await HandleProjectAddNewFolder(folderPath);
+            newFolderItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddNewFolder(folderPath), nameof(HandleProjectAddNewFolder));
             addMenu.Items.Add(newFolderItem);
 
             var classItem = new MenuItem { Header = "Class..." };
-            classItem.Click += async (s, e) => await HandleProjectAddClass(projectPath, folderPath);
+            classItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleProjectAddClass(projectPath, folderPath), nameof(HandleProjectAddClass));
             addMenu.Items.Add(classItem);
 
             menu.Items.Add(new Separator());
@@ -1001,7 +1002,7 @@ namespace SpanCoder.Shell
             menu.Items.Add(new Separator());
 
             var deleteItem = new MenuItem { Header = "Delete" };
-            deleteItem.Click += async (s, e) => await HandleDeleteFile(filePath);
+            deleteItem.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(HandleDeleteFile(filePath), nameof(HandleDeleteFile));
             menu.Items.Add(deleteItem);
 
             return menu;
@@ -1308,9 +1309,9 @@ namespace {ns}
                     dir = Path.GetDirectoryName(dir);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
-                // Ignore filesystem access exceptions
+                SpanCoder.Contracts.SpanCoderDiagnostics.LogDebug($"[SidebarFileTree] Project file probe skipped: {ex.Message}");
             }
             return null;
         }

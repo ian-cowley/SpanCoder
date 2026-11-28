@@ -24,7 +24,9 @@ namespace SpanCoder.Tests
                 MetadataReference.CreateFromFile(typeof(CommandAttribute).Assembly.Location),
                 MetadataReference.CreateFromFile(typeof(System.Net.Sockets.TcpClient).Assembly.Location),
                 MetadataReference.CreateFromFile(typeof(System.Text.Json.JsonSerializer).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(System.Buffers.ArrayBufferWriter<byte>).Assembly.Location),
                 MetadataReference.CreateFromFile(Assembly.Load("System.Runtime").Location),
+                MetadataReference.CreateFromFile(Assembly.Load("System.Memory").Location),
                 MetadataReference.CreateFromFile(Assembly.Load("System.Collections").Location),
                 MetadataReference.CreateFromFile(Assembly.Load("System.Net.Primitives").Location),
             };
@@ -147,7 +149,12 @@ namespace DemoPlugin
     }
 }";
 
-            var (_, runResult) = RunGenerator(source);
+            var (outputCompilation, runResult) = RunGenerator(source);
+
+            var errors = outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+            Assert.Empty(errors);
+            using var peStream = new System.IO.MemoryStream();
+            Assert.True(outputCompilation.Emit(peStream).Success);
 
             var hostTree = runResult.GeneratedTrees.SingleOrDefault(t => t.FilePath.EndsWith("SpanCoderPluginHost.g.cs"));
             Assert.NotNull(hostTree);

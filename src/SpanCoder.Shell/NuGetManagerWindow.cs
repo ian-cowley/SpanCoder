@@ -174,7 +174,7 @@ namespace SpanCoder.Shell
                 FontWeight = FontWeight.Bold,
                 CornerRadius = new CornerRadius(3)
             };
-            _refreshBtn.Click += async (s, e) => await RefreshAllAsync();
+            _refreshBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(RefreshAllAsync(), nameof(RefreshAllAsync));
 
             _prereleaseCheck = new CheckBox
             {
@@ -932,9 +932,10 @@ namespace SpanCoder.Shell
                             border.Background = Brushes.Transparent;
                         });
                     }
-                    catch
+                    catch (Exception ex)
                     {
                         // Keep initials
+                        SpanCoderDiagnostics.LogDebug($"[NuGetManager] Icon fetch skipped for '{iconUrl}': {ex.Message}");
                     }
                 });
             }
@@ -1029,7 +1030,7 @@ namespace SpanCoder.Shell
                 CornerRadius = new CornerRadius(3),
                 FontSize = 12
             };
-            installBtn.Click += async (s, e) =>
+            installBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 var targetVer = versionCombo.SelectedItem as string;
                 if (!string.IsNullOrEmpty(targetVer))
@@ -1038,7 +1039,7 @@ namespace SpanCoder.Shell
                     string args = $"add \"{_projectPath}\" package \"{packageId}\" --version \"{targetVer}\"";
                     await RunPackageCommandAsync(args, $"{actionStr} {packageId} to version {targetVer}");
                 }
-            };
+            }, "NuGetInstallOrUpdate");
             actionGrid.Children.Add(installBtn);
             Grid.SetColumn(installBtn, 1);
 
@@ -1054,11 +1055,11 @@ namespace SpanCoder.Shell
                     CornerRadius = new CornerRadius(3),
                     FontSize = 12
                 };
-                uninstallBtn.Click += async (s, e) =>
+                uninstallBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
                 {
                     string args = $"remove \"{_projectPath}\" package \"{packageId}\"";
                     await RunPackageCommandAsync(args, $"Uninstalling {packageId}");
-                };
+                }, "NuGetUninstall");
                 actionGrid.Children.Add(uninstallBtn);
                 Grid.SetColumn(uninstallBtn, 2);
             }

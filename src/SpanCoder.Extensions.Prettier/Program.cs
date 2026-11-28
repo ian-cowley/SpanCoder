@@ -16,8 +16,6 @@ namespace SpanCoder.Extensions.Prettier
 
         internal static async Task Main(string[] args)
         {
-            SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
-
             int port = 0;
             for (int i = 0; i < args.Length; i++)
             {
@@ -31,6 +29,11 @@ namespace SpanCoder.Extensions.Prettier
             {
                 SpanCoderDiagnostics.LogInformation("Usage: plugin --port <port>");
                 return;
+            }
+
+            if (ReferenceEquals(SpanCoderDiagnostics.Logger, NullGlacierLogger.Instance))
+            {
+                SpanCoderDiagnostics.Logger = new ConsoleGlacierLogger(LogLevel.Information);
             }
 
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -135,14 +138,22 @@ namespace SpanCoder.Extensions.Prettier
             {
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "cmd.exe",
-                    Arguments = $"/c npx prettier --stdin-filepath \"{filePath}\"",
+                    FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "npx",
                     RedirectStandardInput = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                if (OperatingSystem.IsWindows())
+                {
+                    psi.ArgumentList.Add("/d");
+                    psi.ArgumentList.Add("/c");
+                    psi.ArgumentList.Add("npx");
+                }
+                psi.ArgumentList.Add("prettier");
+                psi.ArgumentList.Add("--stdin-filepath");
+                psi.ArgumentList.Add(filePath);
 
                 using (var proc = Process.Start(psi))
                 {
@@ -184,14 +195,17 @@ namespace SpanCoder.Extensions.Prettier
             {
                 try
                 {
-                    using (var doc = JsonDocument.Parse(content))
+                    using var doc = JsonDocument.Parse(content);
+                    using var ms = new MemoryStream();
+                    using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
                     {
-                        var options = new JsonSerializerOptions { WriteIndented = true };
-                        return JsonSerializer.Serialize(doc, options);
+                        doc.WriteTo(writer);
                     }
+                    return Encoding.UTF8.GetString(ms.ToArray());
                 }
-                catch
+                catch (JsonException ex)
                 {
+                    SpanCoderDiagnostics.LogWarning($"[PrettierPlugin] Invalid JSON fallback for '{filePath}': {ex.Message}");
                 }
             }
             else if (ext == ".js" || ext == ".css")

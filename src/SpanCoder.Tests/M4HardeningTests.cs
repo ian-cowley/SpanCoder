@@ -23,6 +23,7 @@ using Xunit;
 
 namespace SpanCoder.Tests
 {
+    [Collection("DiagnosticsTests")]
     public class M4HardeningTests
     {
         [Fact]
@@ -1029,6 +1030,104 @@ namespace SharedNs
             string corrupted = Convert.ToBase64String(bytes);
             string decryptedCorrupt = DpapiHelper.Decrypt(corrupted);
             Assert.NotEqual("SpanCoderSecretToken123", decryptedCorrupt);
+        }
+
+        [Fact]
+        public void TryParseSafeDeployCommand_RejectsMetacharactersAndNestedShells()
+        {
+            Assert.True(ShellWindow.TryParseSafeDeployCommand("esptool.py --chip esp32 write_flash 0x1000 \"build/app.bin\"", out string exe, out var args, out _));
+            Assert.Equal("esptool.py", exe);
+            Assert.Equal(5, args.Count);
+
+            Assert.False(ShellWindow.TryParseSafeDeployCommand("esptool.py & calc.exe", out _, out _, out _));
+            Assert.False(ShellWindow.TryParseSafeDeployCommand("cmd.exe /c dir", out _, out _, out _));
+            Assert.False(ShellWindow.TryParseSafeDeployCommand("powershell -Command whoami", out _, out _, out _));
+            Assert.False(ShellWindow.TryParseSafeDeployCommand("tool.exe | findstr x", out _, out _, out _));
+        }
+
+        [Fact]
+        public async Task CollabServer_RejectsOversizedPositionAndSpoofedClientId()
+        {
+            int port = GetAvailablePort();
+            var server = new CollabServer(port);
+            server.Start();
+
+            try
+            {
+                using var ws1 = new ClientWebSocket();
+                using var ws2 = new ClientWebSocket();
+                ws1.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
+                ws2.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
+                await ws1.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/"), CancellationToken.None);
+                await ws2.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/"), CancellationToken.None);
+
+                // Drain initial Sync
+                var buf = new byte[4096];
+                await ws1.ReceiveAsync(buf, CancellationToken.None);
+                await ws2.ReceiveAsync(buf, CancellationToken.None);
+
+                // 1. Oversized Position array (>64) must be dropped without touching CRDT state
+                var oversized = new CollabInsertMessage
+                {
+                    Position = Enumerable.Repeat(1, 100).ToArray(),
+                    Value = 'X',
+                    ClientId = "alice",
+                    Clock = 1
+                };
+                await SendCollabPayloadAsync(ws1, CollabMessageTypes.Insert,
+                    JsonSerializer.Serialize(oversized, CollabJsonContext.Default.CollabInsertMessage));
+
+                // 2. Valid insert binds ws1 to "alice"; wait until ws2 receives the broadcast
+                var validAlice = new CollabInsertMessage
+                {
+                    Position = new[] { 10 },
+                    Value = 'A',
+                    ClientId = "alice",
+                    Clock = 2
+                };
+                await SendCollabPayloadAsync(ws1, CollabMessageTypes.Insert,
+                    JsonSerializer.Serialize(validAlice, CollabJsonContext.Default.CollabInsertMessage));
+
+                using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var aliceBroadcast = await ws2.ReceiveAsync(buf, waitCts.Token);
+                Assert.True(aliceBroadcast.Count > 0);
+
+                // 3. ws2 trying to spoof "alice" must be dropped; ws2 sending as "bob" succeeds
+                var spoofAlice = new CollabInsertMessage
+                {
+                    Position = new[] { 20 },
+                    Value = 'S',
+                    ClientId = "alice",
+                    Clock = 3
+                };
+                await SendCollabPayloadAsync(ws2, CollabMessageTypes.Insert,
+                    JsonSerializer.Serialize(spoofAlice, CollabJsonContext.Default.CollabInsertMessage));
+
+                var validBob = new CollabInsertMessage
+                {
+                    Position = new[] { 30 },
+                    Value = 'B',
+                    ClientId = "bob",
+                    Clock = 4
+                };
+                await SendCollabPayloadAsync(ws2, CollabMessageTypes.Insert,
+                    JsonSerializer.Serialize(validBob, CollabJsonContext.Default.CollabInsertMessage));
+
+                var bobBroadcast = await ws1.ReceiveAsync(buf, waitCts.Token);
+                Assert.True(bobBroadcast.Count > 0);
+                Assert.Equal("AB", server.Document.GetText());
+            }
+            finally
+            {
+                server.Stop();
+            }
+        }
+
+        private static Task SendCollabPayloadAsync(ClientWebSocket ws, string type, string data)
+        {
+            var payload = new CollabPayload { Type = type, Data = data };
+            byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, CollabJsonContext.Default.CollabPayload));
+            return ws.SendAsync(bytes, WebSocketMessageType.Text, true, CancellationToken.None);
         }
 
         private static string AssemblyLoadByName(string name)

@@ -1482,9 +1482,15 @@ namespace SpanCoder.Shell
         public void RunHardwareDeploymentCommand(string deployCmd)
         {
             if (string.IsNullOrEmpty(WorkspaceRootPath) || _outputControl == null) return;
+            if (!TryParseSafeDeployCommand(deployCmd, out string exe, out List<string> args, out string rejectReason))
+            {
+                FocusOutputTab("Deploy");
+                _outputControl.AppendText("Deploy", $"\n[Deployment Rejected: {rejectReason}]\n");
+                return;
+            }
 
             FocusOutputTab("Deploy");
-            _outputControl.AppendText("Deploy", $"\n> Executing deployment: {deployCmd}\n");
+            _outputControl.AppendText("Deploy", $"\n> Executing deployment: {exe}\n");
 
             Task.Run(async () =>
             {
@@ -1492,14 +1498,17 @@ namespace SpanCoder.Shell
                 {
                     var psi = new System.Diagnostics.ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c \"{deployCmd}\"",
+                        FileName = exe,
                         WorkingDirectory = WorkspaceRootPath,
                         UseShellExecute = false,
                         CreateNoWindow = true,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true
                     };
+                    foreach (string arg in args)
+                    {
+                        psi.ArgumentList.Add(arg);
+                    }
 
                     using var proc = new System.Diagnostics.Process { StartInfo = psi };
                     proc.OutputDataReceived += (s, e) =>
@@ -1547,6 +1556,107 @@ namespace SpanCoder.Shell
                     });
                 }
             });
+        }
+
+        internal static bool TryParseSafeDeployCommand(
+            string deployCmd,
+            out string executable,
+            out List<string> arguments,
+            out string rejectReason)
+        {
+            executable = string.Empty;
+            arguments = new List<string>();
+            rejectReason = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(deployCmd))
+            {
+                rejectReason = "Command cannot be empty.";
+                return false;
+            }
+
+            string[] disallowedTokens = { "$(", "`", "&", "||", ";", "|", ">", "<", "\r", "\n", "\0", "%", "^" };
+            foreach (string tok in disallowedTokens)
+            {
+                if (deployCmd.Contains(tok, StringComparison.Ordinal))
+                {
+                    rejectReason = $"Disallowed shell metacharacter '{tok}' detected.";
+                    return false;
+                }
+            }
+
+            var current = new System.Text.StringBuilder();
+            bool inQuotes = false;
+            char quoteChar = '\0';
+            for (int i = 0; i < deployCmd.Length; i++)
+            {
+                char c = deployCmd[i];
+                if (inQuotes)
+                {
+                    if (c == quoteChar)
+                    {
+                        inQuotes = false;
+                    }
+                    else
+                    {
+                        current.Append(c);
+                    }
+                }
+                else if (c == '"' || c == '\'')
+                {
+                    inQuotes = true;
+                    quoteChar = c;
+                }
+                else if (char.IsWhiteSpace(c))
+                {
+                    if (current.Length > 0)
+                    {
+                        arguments.Add(current.ToString());
+                        current.Clear();
+                    }
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+
+            if (inQuotes)
+            {
+                rejectReason = "Unterminated quote in deployment command.";
+                return false;
+            }
+
+            if (current.Length > 0)
+            {
+                arguments.Add(current.ToString());
+            }
+
+            if (arguments.Count == 0)
+            {
+                rejectReason = "Command cannot be empty.";
+                return false;
+            }
+
+            executable = arguments[0];
+            arguments.RemoveAt(0);
+
+            string exeName = Path.GetFileName(executable);
+            if (exeName.Equals("cmd", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("powershell", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("pwsh", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("sh", StringComparison.OrdinalIgnoreCase) ||
+                exeName.Equals("bash", StringComparison.OrdinalIgnoreCase))
+            {
+                executable = string.Empty;
+                arguments.Clear();
+                rejectReason = $"Nested shell '{exeName}' is disallowed in deployment commands.";
+                return false;
+            }
+
+            return true;
         }
     }
 

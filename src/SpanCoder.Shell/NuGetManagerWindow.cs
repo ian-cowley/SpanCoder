@@ -418,13 +418,16 @@ namespace SpanCoder.Shell
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = $"list \"{_projectPath}\" package --include-transitive",
                     WorkingDirectory = _projectDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = false, // Set to false to prevent deadlock
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                psi.ArgumentList.Add("list");
+                psi.ArgumentList.Add(_projectPath);
+                psi.ArgumentList.Add("package");
+                psi.ArgumentList.Add("--include-transitive");
 
                 using var process = new System.Diagnostics.Process { StartInfo = psi };
                 var outputBuilder = new System.Text.StringBuilder();
@@ -1033,11 +1036,12 @@ namespace SpanCoder.Shell
             installBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 var targetVer = versionCombo.SelectedItem as string;
-                if (!string.IsNullOrEmpty(targetVer))
+                if (IsSafePackageToken(packageId) && IsSafePackageToken(targetVer))
                 {
                     string actionStr = !string.IsNullOrEmpty(installedVersion) ? "Updating" : "Installing";
-                    string args = $"add \"{_projectPath}\" package \"{packageId}\" --version \"{targetVer}\"";
-                    await RunPackageCommandAsync(args, $"{actionStr} {packageId} to version {targetVer}");
+                    await RunPackageCommandAsync(
+                        ["add", _projectPath, "package", packageId, "--version", targetVer!],
+                        $"{actionStr} {packageId} to version {targetVer}");
                 }
             }, "NuGetInstallOrUpdate");
             actionGrid.Children.Add(installBtn);
@@ -1057,8 +1061,12 @@ namespace SpanCoder.Shell
                 };
                 uninstallBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
                 {
-                    string args = $"remove \"{_projectPath}\" package \"{packageId}\"";
-                    await RunPackageCommandAsync(args, $"Uninstalling {packageId}");
+                    if (IsSafePackageToken(packageId))
+                    {
+                        await RunPackageCommandAsync(
+                            ["remove", _projectPath, "package", packageId],
+                            $"Uninstalling {packageId}");
+                    }
                 }, "NuGetUninstall");
                 actionGrid.Children.Add(uninstallBtn);
                 Grid.SetColumn(uninstallBtn, 2);
@@ -1128,7 +1136,20 @@ namespace SpanCoder.Shell
             }
         }
 
-        private async Task RunPackageCommandAsync(string arguments, string statusMessage)
+        private static bool IsSafePackageToken(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith('-'))
+                return false;
+
+            foreach (char c in value)
+            {
+                if (!(char.IsLetterOrDigit(c) || c is '.' or '-' or '_' or '+'))
+                    return false;
+            }
+            return true;
+        }
+
+        private async Task RunPackageCommandAsync(IReadOnlyList<string> arguments, string statusMessage)
         {
             ShowBusyOverlay(true, statusMessage);
 
@@ -1137,13 +1158,16 @@ namespace SpanCoder.Shell
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = arguments,
                     WorkingDirectory = _projectDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = false, // Set to false to avoid deadlock
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                foreach (string arg in arguments)
+                {
+                    psi.ArgumentList.Add(arg);
+                }
 
                 using var process = new System.Diagnostics.Process { StartInfo = psi };
                 var outputBuilder = new System.Text.StringBuilder();

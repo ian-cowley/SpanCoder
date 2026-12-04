@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -16,17 +17,65 @@ namespace SpanCoder.App
 {
     public class ExtensionManager : IExtensionManager, IDisposable
     {
+        private const int MaxPendingTokens = 64;
+        private const int MaxConcurrentExtensionConnections = 64;
+        private static readonly TimeSpan PendingTokenTtl = TimeSpan.FromSeconds(60);
+
+        private sealed record PendingTokenEntry(byte[] TokenHash, string ExtensionId, DateTimeOffset ExpiresUtc);
+
         private TcpListener? _listener;
         private readonly ConcurrentDictionary<string, (TcpClient Client, NetworkStream Stream, object WriteLock)> _activeExtensions = new();
-        private readonly ConcurrentDictionary<string, string> _pendingTokens = new();
+        private readonly ConcurrentDictionary<string, PendingTokenEntry> _pendingTokens = new();
         private readonly ConcurrentDictionary<string, Process> _extensionProcesses = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _connectionGate = new(MaxConcurrentExtensionConnections, MaxConcurrentExtensionConnections);
         private readonly CancellationTokenSource _cts = new();
         private readonly string _pluginsDirectory;
         private readonly ConcurrentDictionary<(string ExtensionId, int DocumentId), TaskCompletionSource<string>> _pendingFormatRequests = new();
 
         public void AddPendingToken(string token, string extensionId)
         {
-            _pendingTokens[token] = extensionId;
+            if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(extensionId))
+                throw new ArgumentException("Token and extensionId must be non-empty.");
+
+            PruneExpiredPendingTokens();
+            if (_pendingTokens.Count >= MaxPendingTokens)
+                throw new InvalidOperationException($"Pending extension token limit ({MaxPendingTokens}) reached.");
+
+            byte[] tokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(token));
+            string hashKey = Convert.ToHexString(tokenHash);
+            _pendingTokens[hashKey] = new PendingTokenEntry(tokenHash, extensionId, DateTimeOffset.UtcNow + PendingTokenTtl);
+        }
+
+        private void PruneExpiredPendingTokens()
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            foreach (var kvp in _pendingTokens)
+            {
+                if (kvp.Value.ExpiresUtc <= now)
+                {
+                    _pendingTokens.TryRemove(kvp.Key, out _);
+                }
+            }
+        }
+
+        private bool VerifyAndConsumePendingToken(string? providedToken, string extensionId)
+        {
+            if (string.IsNullOrEmpty(providedToken) || string.IsNullOrEmpty(extensionId))
+                return false;
+
+            PruneExpiredPendingTokens();
+            byte[] providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(providedToken));
+            string hashKey = Convert.ToHexString(providedHash);
+
+            if (_pendingTokens.TryGetValue(hashKey, out PendingTokenEntry? entry) &&
+                CryptographicOperations.FixedTimeEquals(providedHash, entry.TokenHash) &&
+                string.Equals(entry.ExtensionId, extensionId, StringComparison.Ordinal) &&
+                entry.ExpiresUtc > DateTimeOffset.UtcNow)
+            {
+                return _pendingTokens.TryRemove(hashKey, out _);
+            }
+
+            return false;
         }
 
         public int Port { get; private set; }
@@ -95,26 +144,25 @@ namespace SpanCoder.App
 
         private void LaunchPlugin(string extensionId, string path, int port)
         {
-            string token = Guid.NewGuid().ToString("N");
-            _pendingTokens[token] = extensionId;
+            string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            AddPendingToken(token, extensionId);
 
-            string executable = path;
-            string arguments = $"--port {port}";
+            bool isDotnetDll = path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+            string executable = isDotnetDll ? "dotnet" : path;
 
-            if (path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-            {
-                executable = "dotnet";
-                arguments = $"\"{path}\" --port {port}";
-            }
-
-            SpanCoderDiagnostics.LogInformation($"[ExtensionManager] Launching plugin process: {executable} {arguments}");
+            SpanCoderDiagnostics.LogInformation($"[ExtensionManager] Launching plugin process '{extensionId}' on port {port}.");
             var psi = new ProcessStartInfo
             {
                 FileName = executable,
-                Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            if (isDotnetDll)
+            {
+                psi.ArgumentList.Add(path);
+            }
+            psi.ArgumentList.Add("--port");
+            psi.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
             psi.EnvironmentVariables["SPANCODER_EXT_TOKEN"] = token;
 
             var proc = Process.Start(psi);
@@ -206,7 +254,13 @@ namespace SpanCoder.App
             {
                 while (!_cts.Token.IsCancellationRequested && _listener != null)
                 {
-                    var client = await _listener.AcceptTcpClientAsync();
+                    var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    if (!_connectionGate.Wait(0))
+                    {
+                        SpanCoderDiagnostics.LogWarning("[ExtensionManager] Connection limit reached; rejecting excess extension connection.");
+                        client.Close();
+                        continue;
+                    }
                     _ = Task.Run(() => HandleClientAsync(client));
                 }
             }
@@ -260,10 +314,10 @@ namespace SpanCoder.App
                 string json = Encoding.UTF8.GetString(jsonSpan);
                 var manifest = ParseManifest(json);
 
-                // Verify token presence and association
-                if (string.IsNullOrEmpty(token) || !_pendingTokens.TryRemove(token, out var expectedId) || expectedId != manifest.Id)
+                // Verify token presence and association without leaking token material into logs
+                if (!VerifyAndConsumePendingToken(token, manifest.Id))
                 {
-                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Client connection rejected: Invalid or unauthorized token '{token}' for extension '{manifest.Id}'.");
+                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Client connection rejected: Invalid or unauthorized token for extension '{manifest.Id}'.");
                     return;
                 }
 
@@ -344,6 +398,8 @@ namespace SpanCoder.App
                     ExtensionUnregistered?.Invoke(registeredExtensionId);
                 }
                 client.Close();
+                try { _connectionGate.Release(); }
+                catch (ObjectDisposedException) { }
             }
         }
 
@@ -664,6 +720,7 @@ namespace SpanCoder.App
                 }
             }
             _activeExtensions.Clear();
+            _connectionGate.Dispose();
         }
     }
 }

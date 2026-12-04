@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.2
+
+- **Secret Protection Hardening (`DpapiHelper`):** Removed legacy V1 deterministic-key / static-IV CBC fallback (fail-closed on unauthenticated V1/raw blobs); upgraded AES-256-GCM fallback to `"SPN\x03"` with header magic bound as AAD (preserving read-only `"SPN\x02"` compatibility); added atomic `0600` (`FileStreamOptions` + `File.Move(..., overwrite: false)` with race re-read) `local.key` creation and corrupt keyfile rejection; zeroized plaintext and unmanaged DPAPI buffers in `finally`.
+- **Extension IPC & CRDT Collab Hardening (`ExtensionManager` & `CollabServer`):** Switched extension tokens to 256-bit `RandomNumberGenerator.GetBytes(32)` verified via SHA-256 + `FixedTimeEquals` with bounded/expiring pending tokens and zero token logging; added `CollabServer.MaxConcurrentClients = 64` connection gate, bounded handshake writes, CRDT `Position`/`Clock`/`ClientId` validation, and server-side `ClientId` binding.
+- **Subprocess Argument Isolation:** Migrated `SidebarFileTree`, `NuGetManagerWindow`, `ExtensionManager`, and `ShellWindow.RunHardwareDeploymentCommand` from interpolated `ProcessStartInfo.Arguments` / `cmd.exe /c` to validated `ArgumentList` invocations.
+
 ## v1.1.0
 
 - **100% Pure C# .NET 10 Architecture**: Removed legacy Python extension host and Python subprocess spawning across all plugins and shell surfaces.

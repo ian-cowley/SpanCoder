@@ -16,10 +16,15 @@ namespace SpanCoder.Shell
 {
     public class CollabServer
     {
+        public const int MaxConcurrentClients = 64;
         private const int MaxHandshakeBytes = 8192;
         private const int MaxWebSocketMessageBytes = 4 * 1024 * 1024;
+        private const int MaxCrdtPositionLength = 64;
+        private const int MaxCrdtClientIdLength = 64;
         private readonly TcpListener _listener;
         private readonly ConcurrentDictionary<string, WebSocket> _clients = new();
+        private readonly ConcurrentDictionary<string, string> _claimedCrdtClientIds = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _clientGate = new(MaxConcurrentClients, MaxConcurrentClients);
         private readonly CancellationTokenSource _cts = new();
         private readonly CrdtDocument _crdtDoc;
         private readonly int _port;
@@ -76,6 +81,12 @@ namespace SpanCoder.Shell
                 try
                 {
                     var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    if (!_clientGate.Wait(0))
+                    {
+                        SpanCoderDiagnostics.LogWarning($"[CollabServer] Max concurrent clients ({MaxConcurrentClients}) reached; rejecting connection.");
+                        client.Close();
+                        continue;
+                    }
                     _ = Task.Run(() => HandleTcpClient(client));
                 }
                 catch (OperationCanceledException)
@@ -111,12 +122,13 @@ namespace SpanCoder.Shell
         private async Task HandleTcpClient(TcpClient client)
         {
             string clientId = Guid.NewGuid().ToString("N").Substring(0, 8);
+            string? boundCrdtClientId = null;
             using var stream = client.GetStream();
             bool upgraded = false;
 
             try
             {
-                // 1. Read HTTP Upgrade headers completely (multi-read loop up to 8192 bytes, 5s timeout)
+                // 1. Read HTTP Upgrade headers and write handshake response within a bounded 5s deadline
                 byte[] buffer = new byte[MaxHandshakeBytes];
                 int totalRead = 0;
                 int headerEndIndex = -1;
@@ -135,63 +147,63 @@ namespace SpanCoder.Shell
                         if (headerEndIndex >= 0)
                             break;
                     }
+
+                    if (headerEndIndex < 0)
+                    {
+                        client.Close();
+                        return;
+                    }
+
+                    string rawHeaders = Encoding.UTF8.GetString(buffer, 0, headerEndIndex);
+                    var headerDict = ParseHttpHeaders(rawHeaders);
+
+                    if (!headerDict.TryGetValue("Upgrade", out string? upgradeVal) ||
+                        !upgradeVal.Equals("websocket", StringComparison.OrdinalIgnoreCase))
+                    {
+                        client.Close();
+                        return;
+                    }
+
+                    if (!headerDict.TryGetValue("Sec-WebSocket-Key", out string? wsKey) ||
+                        string.IsNullOrWhiteSpace(wsKey))
+                    {
+                        client.Close();
+                        return;
+                    }
+
+                    // Extract Bearer or X-SpanCoder-Token credential
+                    string? token = null;
+                    if (headerDict.TryGetValue("Authorization", out string? authHeader) &&
+                        authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        token = authHeader.Substring("Bearer ".Length).Trim();
+                    }
+                    else if (headerDict.TryGetValue("X-SpanCoder-Token", out string? customToken))
+                    {
+                        token = customToken.Trim();
+                    }
+
+                    if (!ValidateToken(token))
+                    {
+                        byte[] unauthorizedBytes = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
+                        await stream.WriteAsync(unauthorizedBytes, handshakeCts.Token);
+                        await stream.FlushAsync(handshakeCts.Token);
+                        SpanCoderDiagnostics.LogWarning($"[CollabServer] Rejected unauthorized WebSocket connection '{clientId}'.");
+                        client.Close();
+                        return;
+                    }
+
+                    string acceptKey = Convert.ToBase64String(SHA1.HashData(Encoding.UTF8.GetBytes(wsKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+
+                    string response = "HTTP/1.1 101 Switching Protocols\r\n" +
+                                      "Upgrade: websocket\r\n" +
+                                      "Connection: Upgrade\r\n" +
+                                      "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
+
+                    byte[] responseBytes = Encoding.UTF8.GetBytes(response);
+                    await stream.WriteAsync(responseBytes, handshakeCts.Token);
+                    await stream.FlushAsync(handshakeCts.Token);
                 }
-
-                if (headerEndIndex < 0)
-                {
-                    client.Close();
-                    return;
-                }
-
-                string rawHeaders = Encoding.UTF8.GetString(buffer, 0, headerEndIndex);
-                var headerDict = ParseHttpHeaders(rawHeaders);
-
-                if (!headerDict.TryGetValue("Upgrade", out string? upgradeVal) ||
-                    !upgradeVal.Equals("websocket", StringComparison.OrdinalIgnoreCase))
-                {
-                    client.Close();
-                    return;
-                }
-
-                if (!headerDict.TryGetValue("Sec-WebSocket-Key", out string? wsKey) ||
-                    string.IsNullOrWhiteSpace(wsKey))
-                {
-                    client.Close();
-                    return;
-                }
-
-                // Extract Bearer or X-SpanCoder-Token credential
-                string? token = null;
-                if (headerDict.TryGetValue("Authorization", out string? authHeader) &&
-                    authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-                {
-                    token = authHeader.Substring("Bearer ".Length).Trim();
-                }
-                else if (headerDict.TryGetValue("X-SpanCoder-Token", out string? customToken))
-                {
-                    token = customToken.Trim();
-                }
-
-                if (!ValidateToken(token))
-                {
-                    byte[] unauthorizedBytes = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray();
-                    await stream.WriteAsync(unauthorizedBytes, _cts.Token);
-                    await stream.FlushAsync(_cts.Token);
-                    SpanCoderDiagnostics.LogWarning($"[CollabServer] Rejected unauthorized WebSocket connection '{clientId}'.");
-                    client.Close();
-                    return;
-                }
-
-                string acceptKey = Convert.ToBase64String(SHA1.HashData(Encoding.UTF8.GetBytes(wsKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
-
-                string response = "HTTP/1.1 101 Switching Protocols\r\n" +
-                                  "Upgrade: websocket\r\n" +
-                                  "Connection: Upgrade\r\n" +
-                                  "Sec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
-
-                byte[] responseBytes = Encoding.UTF8.GetBytes(response);
-                await stream.WriteAsync(responseBytes, _cts.Token);
-                await stream.FlushAsync(_cts.Token);
 
                 // 2. Upgrade stream to WebSocket
                 using WebSocket webSocket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(30));
@@ -257,7 +269,7 @@ namespace SpanCoder.Shell
 
                             if (payload != null)
                             {
-                                await ProcessClientMessage(clientId, payload);
+                                await ProcessClientMessage(clientId, payload, boundCrdtClientId, claimed => boundCrdtClientId = claimed);
                             }
                         }
                     }
@@ -274,7 +286,15 @@ namespace SpanCoder.Shell
             finally
             {
                 _clients.TryRemove(clientId, out _);
+                if (boundCrdtClientId != null &&
+                    _claimedCrdtClientIds.TryGetValue(boundCrdtClientId, out string? owner) &&
+                    owner == clientId)
+                {
+                    _claimedCrdtClientIds.TryRemove(boundCrdtClientId, out _);
+                }
                 client.Close();
+                try { _clientGate.Release(); }
+                catch (ObjectDisposedException) { }
                 SpanCoderDiagnostics.LogInformation($"[CollabServer] Client '{clientId}' disconnected.");
 
                 if (upgraded)
@@ -313,28 +333,76 @@ namespace SpanCoder.Shell
             return dict;
         }
 
-        private async Task ProcessClientMessage(string senderId, CollabPayload payload)
+        private static bool IsValidCrdtPosition(int[]? position)
+        {
+            if (position == null || position.Length == 0 || position.Length > MaxCrdtPositionLength)
+                return false;
+
+            for (int i = 0; i < position.Length; i++)
+            {
+                if (position[i] < 0 || position[i] > CrdtDocument.Base)
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool IsValidCrdtClientId(string? clientId) =>
+            !string.IsNullOrWhiteSpace(clientId) && clientId.Length <= MaxCrdtClientIdLength;
+
+        private async Task ProcessClientMessage(
+            string senderId,
+            CollabPayload payload,
+            string? boundCrdtClientId,
+            Action<string> bindClientId)
         {
             switch (payload.Type)
             {
                 case CollabMessageTypes.Insert:
                     {
                         var msg = JsonSerializer.Deserialize(payload.Data, CollabJsonContext.Default.CollabInsertMessage);
-                        if (msg != null)
+                        if (msg == null ||
+                            !IsValidCrdtPosition(msg.Position) ||
+                            msg.Clock < 0 ||
+                            !IsValidCrdtClientId(msg.ClientId))
                         {
-                            _crdtDoc.ApplyRemoteInsert(msg);
-                            await BroadcastAsync(senderId, payload);
+                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped invalid CRDT Insert from '{senderId}'.");
+                            return;
                         }
+
+                        if (boundCrdtClientId == null)
+                        {
+                            if (!_claimedCrdtClientIds.TryAdd(msg.ClientId, senderId) &&
+                                (!_claimedCrdtClientIds.TryGetValue(msg.ClientId, out string? existingOwner) || existingOwner != senderId))
+                            {
+                                SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped spoofed CRDT ClientId '{msg.ClientId}' from '{senderId}'.");
+                                return;
+                            }
+                            bindClientId(msg.ClientId);
+                        }
+                        else if (!string.Equals(boundCrdtClientId, msg.ClientId, StringComparison.Ordinal))
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped mismatched CRDT ClientId '{msg.ClientId}' from '{senderId}'.");
+                            return;
+                        }
+
+                        _crdtDoc.ApplyRemoteInsert(msg);
+                        await BroadcastAsync(senderId, payload);
                         break;
                     }
                 case CollabMessageTypes.Delete:
                     {
                         var msg = JsonSerializer.Deserialize(payload.Data, CollabJsonContext.Default.CollabDeleteMessage);
-                        if (msg != null)
+                        if (msg == null ||
+                            !IsValidCrdtPosition(msg.Position) ||
+                            msg.Clock < 0 ||
+                            !IsValidCrdtClientId(msg.ClientId))
                         {
-                            _crdtDoc.ApplyRemoteDelete(msg);
-                            await BroadcastAsync(senderId, payload);
+                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped invalid CRDT Delete from '{senderId}'.");
+                            return;
                         }
+
+                        _crdtDoc.ApplyRemoteDelete(msg);
+                        await BroadcastAsync(senderId, payload);
                         break;
                     }
                 case CollabMessageTypes.Cursor:

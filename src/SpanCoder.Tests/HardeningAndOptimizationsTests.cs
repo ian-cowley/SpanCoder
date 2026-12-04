@@ -17,9 +17,9 @@ namespace SpanCoder.Tests
     public class HardeningAndOptimizationsTests
     {
         [Fact]
-        public void TestDpapiHelperFallbackRandomizedAndLegacy()
+        public void TestDpapiHelperFallbackV3AadAndFailClosedLegacy()
         {
-            // 1. Test fallback encrypt / decrypt via reflection
+            // 1. Test V3 AES-256-GCM fallback encrypt / decrypt via reflection
             var encryptMethod = typeof(DpapiHelper).GetMethod("EncryptFallback", BindingFlags.NonPublic | BindingFlags.Static);
             var decryptMethod = typeof(DpapiHelper).GetMethod("DecryptFallback", BindingFlags.NonPublic | BindingFlags.Static);
 
@@ -28,7 +28,7 @@ namespace SpanCoder.Tests
 
             string plaintext = "SuperSecretApiKey123!";
 
-            // Encrypting twice should yield different ciphertexts due to randomized IVs
+            // Encrypting twice should yield different ciphertexts due to randomized 96-bit nonces
             string cipher1 = (string)encryptMethod.Invoke(null, new object[] { plaintext })!;
             string cipher2 = (string)encryptMethod.Invoke(null, new object[] { plaintext })!;
 
@@ -36,39 +36,46 @@ namespace SpanCoder.Tests
             Assert.NotEmpty(cipher2);
             Assert.NotEqual(cipher1, cipher2);
 
-            // Both should decrypt back to plaintext
-            string decrypted1 = (string)decryptMethod.Invoke(null, new object[] { cipher1 })!;
-            string decrypted2 = (string)decryptMethod.Invoke(null, new object[] { cipher2 })!;
+            byte[] raw1 = Convert.FromBase64String(cipher1);
+            Assert.Equal((byte)'S', raw1[0]);
+            Assert.Equal((byte)'P', raw1[1]);
+            Assert.Equal((byte)'N', raw1[2]);
+            Assert.Equal(0x03, raw1[3]);
 
-            Assert.Equal(plaintext, decrypted1);
-            Assert.Equal(plaintext, decrypted2);
+            // Modifying header magic byte must fail AAD authentication
+            byte[] tamperedMagic = (byte[])raw1.Clone();
+            tamperedMagic[3] = 0x02;
+            Assert.Equal(string.Empty, (string)decryptMethod.Invoke(null, new object[] { Convert.ToBase64String(tamperedMagic) })!);
 
-            // 2. Test legacy IV compatibility
-            // We manually construct legacy encryption (with static IV) to see if DecryptFallback can decrypt it.
-            var getKeyMethod = typeof(DpapiHelper).GetMethod("GetFallbackKey", BindingFlags.NonPublic | BindingFlags.Static);
-            var getIvMethod = typeof(DpapiHelper).GetMethod("GetFallbackIv", BindingFlags.NonPublic | BindingFlags.Static);
+            // Both intact payloads should decrypt back to plaintext
+            Assert.Equal(plaintext, (string)decryptMethod.Invoke(null, new object[] { cipher1 })!);
+            Assert.Equal(plaintext, (string)decryptMethod.Invoke(null, new object[] { cipher2 })!);
 
-            Assert.NotNull(getKeyMethod);
-            Assert.NotNull(getIvMethod);
+            // 2. Verify insecure V1 deterministic key/IV methods are removed and unauthenticated payloads fail closed
+            Assert.Null(typeof(DpapiHelper).GetMethod("GetFallbackKey", BindingFlags.NonPublic | BindingFlags.Static));
+            Assert.Null(typeof(DpapiHelper).GetMethod("GetFallbackIv", BindingFlags.NonPublic | BindingFlags.Static));
 
-            byte[] key = (byte[])getKeyMethod.Invoke(null, null)!;
-            byte[] legacyIv = (byte[])getIvMethod.Invoke(null, null)!;
+            byte[] v1Fake = new byte[4 + 16 + 16];
+            v1Fake[0] = 0x53; v1Fake[1] = 0x50; v1Fake[2] = 0x4E; v1Fake[3] = 0x01;
+            Assert.Equal(string.Empty, (string)decryptMethod.Invoke(null, new object[] { Convert.ToBase64String(v1Fake) })!);
+            Assert.Equal(string.Empty, (string)decryptMethod.Invoke(null, new object[] { Convert.ToBase64String(Encoding.UTF8.GetBytes("raw-legacy-blob")) })!);
 
-            using var aes = System.Security.Cryptography.Aes.Create();
-            aes.Key = key;
-            aes.IV = legacyIv;
-
-            using var ms = new MemoryStream();
-            using (var cs = new System.Security.Cryptography.CryptoStream(ms, aes.CreateEncryptor(), System.Security.Cryptography.CryptoStreamMode.Write))
+            // 3. Isolated keyfile check: V3 round-trip and corrupt keyfile rejection
+            string tempDir = Path.Combine(Path.GetTempPath(), "spancoder_keytest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
             {
-                byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
-                cs.Write(plainBytes, 0, plainBytes.Length);
-            }
-            string legacyCipher = Convert.ToBase64String(ms.ToArray());
+                string keyPath = Path.Combine(tempDir, "local.key");
+                string encIso = DpapiHelper.EncryptFallbackWithKeyPath(plaintext, keyPath);
+                Assert.Equal(plaintext, DpapiHelper.DecryptFallbackWithKeyPath(encIso, keyPath));
 
-            // Attempt to decrypt legacy ciphertext using DecryptFallback
-            string legacyDecrypted = (string)decryptMethod.Invoke(null, new object[] { legacyCipher })!;
-            Assert.Equal(plaintext, legacyDecrypted);
+                File.WriteAllBytes(keyPath, new byte[17]);
+                Assert.Throws<System.Security.Cryptography.CryptographicException>(() => DpapiHelper.GetOrCreateLocalAesKey(keyPath));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
         }
 
         [Fact]

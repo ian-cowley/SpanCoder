@@ -553,10 +553,10 @@ namespace SpanCoder.Shell
         {
             string solutionDir = Path.GetDirectoryName(solutionPath) ?? "";
             string solutionName = Path.GetFileNameWithoutExtension(solutionPath);
-            string args = $"build \"{solutionPath}\"";
-            if (!string.IsNullOrEmpty(extraArgs))
+            var args = new List<string> { "build", solutionPath };
+            if (!string.IsNullOrWhiteSpace(extraArgs))
             {
-                args += " " + extraArgs;
+                args.Add(extraArgs.Trim());
             }
             string taskName = string.IsNullOrEmpty(extraArgs) ? "Build" : "Rebuild";
             await RunDotnetCommand(solutionDir, args, $"{taskName} {solutionName}");
@@ -566,7 +566,7 @@ namespace SpanCoder.Shell
         {
             string solutionDir = Path.GetDirectoryName(solutionPath) ?? "";
             string solutionName = Path.GetFileNameWithoutExtension(solutionPath);
-            await RunDotnetCommand(solutionDir, $"clean \"{solutionPath}\"", $"Clean {solutionName}");
+            await RunDotnetCommand(solutionDir, new[] { "clean", solutionPath }, $"Clean {solutionName}");
         }
 
         private async Task HandleAddSolutionFolder(string solutionPath, string? targetFolder)
@@ -699,15 +699,26 @@ namespace SpanCoder.Shell
                 projectDir = Path.Combine(solutionDir, result.Value.Name);
             }
 
+            if (!IsSafeProjectIdentifier(result.Value.Template) || !IsSafeProjectIdentifier(result.Value.Name))
+            {
+                UpdateStatus("Invalid project template or name.");
+                return;
+            }
+
             try
             {
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = $"new {result.Value.Template} -n {result.Value.Name} -o \"{projectDir}\"",
                     CreateNoWindow = true,
                     UseShellExecute = false
                 };
+                psi.ArgumentList.Add("new");
+                psi.ArgumentList.Add(result.Value.Template);
+                psi.ArgumentList.Add("-n");
+                psi.ArgumentList.Add(result.Value.Name);
+                psi.ArgumentList.Add("-o");
+                psi.ArgumentList.Add(projectDir);
                 var process = System.Diagnostics.Process.Start(psi);
                 if (process != null)
                 {
@@ -1008,14 +1019,27 @@ namespace SpanCoder.Shell
             return menu;
         }
 
+        private static bool IsSafeProjectIdentifier(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith('-'))
+                return false;
+
+            foreach (char c in value)
+            {
+                if (!(char.IsLetterOrDigit(c) || c is '.' or '-' or '_'))
+                    return false;
+            }
+            return true;
+        }
+
         private async Task HandleBuildProject(string projectPath, string extraArgs)
         {
             string projectDir = Path.GetDirectoryName(projectPath) ?? "";
             string projectName = Path.GetFileNameWithoutExtension(projectPath);
-            string args = $"build \"{projectPath}\"";
-            if (!string.IsNullOrEmpty(extraArgs))
+            var args = new List<string> { "build", projectPath };
+            if (!string.IsNullOrWhiteSpace(extraArgs))
             {
-                args += " " + extraArgs;
+                args.Add(extraArgs.Trim());
             }
             string taskName = string.IsNullOrEmpty(extraArgs) ? "Build" : "Rebuild";
             await RunDotnetCommand(projectDir, args, $"{taskName} {projectName}");
@@ -1025,7 +1049,7 @@ namespace SpanCoder.Shell
         {
             string projectDir = Path.GetDirectoryName(projectPath) ?? "";
             string projectName = Path.GetFileNameWithoutExtension(projectPath);
-            await RunDotnetCommand(projectDir, $"clean \"{projectPath}\"", $"Clean {projectName}");
+            await RunDotnetCommand(projectDir, new[] { "clean", projectPath }, $"Clean {projectName}");
         }
 
         private async Task HandleManageNuGet(string projectPath)
@@ -1035,7 +1059,7 @@ namespace SpanCoder.Shell
             await managerWin.ShowDialog(_ownerWindow);
         }
 
-        private async Task RunDotnetCommand(string workingDir, string arguments, string taskName)
+        private async Task RunDotnetCommand(string workingDir, IReadOnlyList<string> arguments, string taskName)
         {
             UpdateStatus($"{taskName} in progress...");
 
@@ -1051,13 +1075,16 @@ namespace SpanCoder.Shell
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "dotnet",
-                    Arguments = arguments,
                     WorkingDirectory = workingDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                foreach (string arg in arguments)
+                {
+                    psi.ArgumentList.Add(arg);
+                }
 
                 var process = new System.Diagnostics.Process { StartInfo = psi };
                 var outputBuilder = new System.Text.StringBuilder();

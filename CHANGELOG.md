@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.12
+
+- **CLR-Safe Out-of-Process Unix PTY (`PtyHost`):** Removed unsafe in-process `forkpty`/`execvp`/`poll`/`kill` P/Invokes and native memory allocations on Unix in `SpanCoder.Shell/PtyHost.cs`, replacing them with out-of-process `System.Diagnostics.Process` wrapping `/usr/bin/script` via `ArgumentList`, safe POSIX shell quoting (`FormatPosixShellCommand`), and `Kill(entireProcessTree: true)` teardown — eliminating the Linux CLR crash (`FailFast` / `SIGSEGV`) while keeping Windows ConPTY untouched.
+- **Symlink-Safe Debugger Path Validation (`IsSafeDebuggerPath`):** Expanded `DisallowedDebuggerShellNames` with `dash`, `ash`, `ksh`, `csh`, `tcsh`, and `fish`, resolved symlink canonical targets so Ubuntu `/bin/sh -> dash` cannot bypass shell blocking, and enforced `AllowedDebuggerNames` binary-name validation on rooted debugger paths.
+- **CI Test Timing & Ubuntu 24.04 Mirror Verification:** Scaled `IpcAndEngineHardeningTests.EngineHost_RapidMultiExtensionAndLargeFileLoads_RespondWithoutBlockingOnLspStartup` timing budgets under `CI=true`, added regression coverage for POSIX shell quoting and symlinked/disallowed debugger paths, and verified 10/10 consecutive clean `371/371` runs plus `linux-x64` Native AOT publish in an Ubuntu 24.04 `.NET 10` container CI mirror before cutting release.
+
 ## v1.1.11
 
 - **IPC Protocol & Engine Concurrency:** Added explicit `LoadFileResponse` and `CloseDocument` IPC messages (eliminating the offset-0 document mirror overwrite data-loss bug and multi-file crash-recovery `ReplayHistory` desync), `ShellWindow.DocumentUiSyncVersion` UI sync tracking, `DisconnectEngine()`, non-blocking per-extension async LSP startup, worker-serialized `RenameRequest`, `IsSafeDebuggerPath` validation, DAP frame/bounds/dispose hardening, Native AOT `MockDapServer` cleanup, and AI cancellation + BOM-free writes.

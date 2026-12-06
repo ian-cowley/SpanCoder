@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.3
+
+- Aligned `Glacier.Desktop` package dependency to `1.2.4`.
+
 ## v1.1.2
 
 - **Secret Protection Hardening (`DpapiHelper`):** Removed legacy V1 deterministic-key / static-IV CBC fallback (fail-closed on unauthenticated V1/raw blobs); upgraded AES-256-GCM fallback to `"SPN\x03"` with header magic bound as AAD (preserving read-only `"SPN\x02"` compatibility); added atomic `0600` (`FileStreamOptions` + `File.Move(..., overwrite: false)` with race re-read) `local.key` creation and corrupt keyfile rejection; zeroized plaintext and unmanaged DPAPI buffers in `finally`.

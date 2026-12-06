@@ -9,7 +9,7 @@
     <PublishAot Condition="'$(PublishAot)' == ''">false</PublishAot>
     <IsTrimmable>true</IsTrimmable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.1.2</Version>
+    <Version>1.1.3</Version>
     <DefineConstants Condition="'$(PublishAot)' != 'true'">$(DefineConstants);USE_ROSLYN_MOCK_LSP</DefineConstants>
   </PropertyGroup>
 

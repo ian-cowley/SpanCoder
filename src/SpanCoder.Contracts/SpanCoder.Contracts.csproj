@@ -9,7 +9,7 @@
     <IsTrimmable>true</IsTrimmable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <PackageId>SpanCoder.Contracts</PackageId>
-    <Version>1.1.2</Version>
+    <Version>1.1.3</Version>
     <Authors>SpanCoder Team</Authors>
     <Description>Contracts and serialization library for SpanCoder IDE extensions.</Description>
   </PropertyGroup>

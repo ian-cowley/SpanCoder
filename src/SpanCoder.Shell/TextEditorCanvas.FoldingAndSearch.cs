@@ -84,7 +84,7 @@ namespace SpanCoder.Shell
                     string pattern = _searchWholeWord ? $@"\b(?:{basePattern})\b" : basePattern;
                     var options = RegexOptions.Multiline;
                     if (!_searchMatchCase) options |= RegexOptions.IgnoreCase;
-                    var regex = new Regex(pattern, options);
+                    var regex = new Regex(pattern, options, TimeSpan.FromSeconds(1));
                     foreach (Match m in regex.Matches(docText))
                     {
                         if (m.Length > 0)
@@ -97,6 +97,15 @@ namespace SpanCoder.Shell
                         }
                     }
                 }
+            }
+            catch (RegexMatchTimeoutException ex)
+            {
+                _searchError = "Search timed out";
+                _activeSearchMatchIndex = -1;
+                SpanCoderDiagnostics.LogWarning($"[TextEditorCanvas] Search regex timed out for '{_searchQuery}': {ex.Message}");
+                SearchMatchesUpdated?.Invoke();
+                InvalidateVisual();
+                return;
             }
             catch (ArgumentException ex)
             {
@@ -203,14 +212,22 @@ namespace SpanCoder.Shell
             LineState currentState = startLineIndex > 0 ? _lineStates[startLineIndex - 1] : LineState.Normal;
             for (int i = startLineIndex; i < lineCount; i++)
             {
-                var lineSpan = Document.GetLine(i, out _, out var rented);
-                int renderLen = lineSpan.Length;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
+                LineState nextState;
+                char[]? rented = null;
+                try
+                {
+                    var lineSpan = Document.GetLine(i, out _, out rented);
+                    int renderLen = lineSpan.Length;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
 
-                string extension = System.IO.Path.GetExtension(Document.FilePath ?? "");
-                var nextState = DocumentLexer.ComputeEndState(lineSpan.Slice(0, renderLen), extension, currentState);
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                    string extension = System.IO.Path.GetExtension(Document.FilePath ?? "");
+                    nextState = DocumentLexer.ComputeEndState(lineSpan.Slice(0, renderLen), extension, currentState);
+                }
+                finally
+                {
+                    if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                }
 
                 _lineStates[i] = nextState;
                 currentState = nextState;
@@ -280,61 +297,67 @@ namespace SpanCoder.Shell
 
             for (int i = 0; i < lineCount; i++)
             {
-                var lineSpan = Document.GetLine(i, out _, out var rented);
-                int len = lineSpan.Length;
-                if (len > 0 && lineSpan[len - 1] == '\n') len--;
-                if (len > 0 && lineSpan[len - 1] == '\r') len--;
-                var cleanSpan = lineSpan.Slice(0, len);
+                char[]? rented = null;
+                try
+                {
+                    var lineSpan = Document.GetLine(i, out _, out rented);
+                    int len = lineSpan.Length;
+                    if (len > 0 && lineSpan[len - 1] == '\n') len--;
+                    if (len > 0 && lineSpan[len - 1] == '\r') len--;
+                    var cleanSpan = lineSpan.Slice(0, len);
 
-                string lineStr = cleanSpan.ToString().Trim();
-                if (lineStr.StartsWith("#region", StringComparison.OrdinalIgnoreCase))
-                {
-                    regionStack.Push(i);
-                }
-                else if (lineStr.StartsWith("#endregion", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (regionStack.Count > 0)
+                    string lineStr = cleanSpan.ToString().Trim();
+                    if (lineStr.StartsWith("#region", StringComparison.OrdinalIgnoreCase))
                     {
-                        int start = regionStack.Pop();
-                        if (i > start)
-                        {
-                            _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
-                        }
+                        regionStack.Push(i);
                     }
-                }
-
-                var lexer = new DocumentLexer(cleanSpan, extension, lexerState);
-                while (lexer.NextToken(out var token, out var nextState))
-                {
-                    lexerState = nextState;
-                    if (token.Type == TokenType.String || token.Type == TokenType.Comment)
+                    else if (lineStr.StartsWith("#endregion", StringComparison.OrdinalIgnoreCase))
                     {
-                        continue;
-                    }
-
-                    var tokenText = cleanSpan.Slice(token.Start, token.Length);
-                    for (int charIdx = 0; charIdx < tokenText.Length; charIdx++)
-                    {
-                        char c = tokenText[charIdx];
-                        if (c == '{')
+                        if (regionStack.Count > 0)
                         {
-                            braceStack.Push(i);
-                        }
-                        else if (c == '}')
-                        {
-                            if (braceStack.Count > 0)
+                            int start = regionStack.Pop();
+                            if (i > start)
                             {
-                                int start = braceStack.Pop();
-                                if (i > start)
+                                _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
+                            }
+                        }
+                    }
+
+                    var lexer = new DocumentLexer(cleanSpan, extension, lexerState);
+                    while (lexer.NextToken(out var token, out var nextState))
+                    {
+                        lexerState = nextState;
+                        if (token.Type == TokenType.String || token.Type == TokenType.Comment)
+                        {
+                            continue;
+                        }
+
+                        var tokenText = cleanSpan.Slice(token.Start, token.Length);
+                        for (int charIdx = 0; charIdx < tokenText.Length; charIdx++)
+                        {
+                            char c = tokenText[charIdx];
+                            if (c == '{')
+                            {
+                                braceStack.Push(i);
+                            }
+                            else if (c == '}')
+                            {
+                                if (braceStack.Count > 0)
                                 {
-                                    _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
+                                    int start = braceStack.Pop();
+                                    if (i > start)
+                                    {
+                                        _foldingRanges.Add(new FoldingRange { StartLine = start, EndLine = i, IsFolded = false });
+                                    }
                                 }
                             }
                         }
                     }
                 }
-
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                finally
+                {
+                    if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                }
             }
 
             RestoreFoldedStates(oldRanges);
@@ -366,7 +389,7 @@ namespace SpanCoder.Shell
                 else
                 {
                     int headerLine = FindFoldingHeader(i);
-                    _docToVisualLine[i] = headerLine >= 0 ? _docToVisualLine[headerLine] : 0;
+                    _docToVisualLine[i] = (uint)headerLine < (uint)_docToVisualLine.Length ? _docToVisualLine[headerLine] : 0;
                 }
             }
 
@@ -405,10 +428,16 @@ namespace SpanCoder.Shell
         private string GetTrimmedLineText(int lineIndex)
         {
             if (Document == null || lineIndex < 0 || lineIndex >= Document.GetLineCount()) return "";
-            var span = Document.GetLine(lineIndex, out _, out var rented);
-            string s = span.ToString().Trim();
-            if (rented != null) ArrayPool<char>.Shared.Return(rented);
-            return s;
+            char[]? rented = null;
+            try
+            {
+                var span = Document.GetLine(lineIndex, out _, out rented);
+                return span.ToString().Trim();
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            }
         }
     }
 }

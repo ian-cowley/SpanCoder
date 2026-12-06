@@ -18,7 +18,7 @@ jobs:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -27,9 +27,10 @@ jobs:
           - os: ubuntu-latest
             rid: linux-x64
             archive_name: spancoder-linux-x64.tar.gz
+          # macos-latest runs on Apple Silicon (ARM64); native osx-arm64 avoids cross-arch ILCompiler/NativeAOT linker failures.
           - os: macos-latest
-            rid: osx-x64
-            archive_name: spancoder-osx-x64.tar.gz
+            rid: osx-arm64
+            archive_name: spancoder-osx-arm64.tar.gz
 
     steps:
       - name: Checkout SpanCoder
@@ -60,10 +61,16 @@ jobs:
         run: dotnet test src/SpanCoder.Tests/SpanCoder.Tests.csproj -c Release --no-build --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s
 
       - name: Install Native AOT Dependencies (Linux)
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang zlib1g-dev
+
+      - name: Native AOT Publish Smoke Check (Linux)
+        if: "!startsWith(github.ref, 'refs/tags/v') && matrix.os == 'ubuntu-latest'"
+        run: |
+          dotnet publish src/SpanCoder.App/SpanCoder.App.csproj -c Release -r ${{ matrix.rid }} --self-contained -o publish-check/app/
+          dotnet publish src/SpanCoder.Engine/SpanCoder.Engine.csproj -c Release -r ${{ matrix.rid }} --self-contained -o publish-check/engine/
 
       - name: Publish SpanCoder App & Engine
         if: startsWith(github.ref, 'refs/tags/v')
@@ -110,7 +117,7 @@ jobs:
       - name: Download macOS Build
         uses: actions/download-artifact@v4
         with:
-          name: osx-x64-build
+          name: osx-arm64-build
           path: ./
 
       - name: Create Release
@@ -119,6 +126,6 @@ jobs:
           files: |
             spancoder-win-x64.zip
             spancoder-linux-x64.tar.gz
-            spancoder-osx-x64.tar.gz
+            spancoder-osx-arm64.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

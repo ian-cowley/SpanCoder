@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
@@ -826,13 +827,14 @@ namespace SpanCoder.Shell
             BinaryMessageSerializer.WriteDocumentSymbolsRequest(buffer, _canvas.Document.Id);
             _engine.Send(buffer);
         }
-        private void StartGitMonitoring()
+        private void InitializeGitMonitoring()
         {
             _gitProvider = new GitVersionProvider();
             _gitProvider.StatusChanged += (changes) =>
             {
                 Dispatcher.UIThread.Post(() =>
                 {
+                    if (_isWindowClosed) return;
                     _gitChangesList.ItemsSource = changes;
                 });
             };
@@ -841,6 +843,7 @@ namespace SpanCoder.Shell
             {
                 Dispatcher.UIThread.Post(() =>
                 {
+                    if (_isWindowClosed) return;
                     _gitBranchStatusText.Text = string.IsNullOrEmpty(branch) ? "Git: -" : $"Git: {branch}";
                 });
             };
@@ -849,6 +852,7 @@ namespace SpanCoder.Shell
             {
                 Dispatcher.UIThread.Post(() =>
                 {
+                    if (_isWindowClosed || _activePane == null) return;
                     if (_canvas.Document?.FilePath == filePath)
                     {
                         _canvas.GitLineChanges = lineChanges;
@@ -861,17 +865,17 @@ namespace SpanCoder.Shell
                 Interval = TimeSpan.FromSeconds(3)
             };
             _gitTimer.Tick += (s, e) => SpanCoderDiagnostics.FireAndForget(RefreshGitStatusAsync(), nameof(RefreshGitStatusAsync));
-            _gitTimer.Start();
         }
 
         private async Task RefreshGitStatusAsync()
         {
-            if (string.IsNullOrEmpty(_fileTree.RootPath)) return;
-            
-            string workingDir = Directory.Exists(_fileTree.RootPath) 
-                ? _fileTree.RootPath 
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested || _gitProvider == null || string.IsNullOrEmpty(_fileTree.RootPath)) return;
+
+            string workingDir = Directory.Exists(_fileTree.RootPath)
+                ? _fileTree.RootPath
                 : Path.GetDirectoryName(_fileTree.RootPath) ?? "";
-                
+
             if (!string.IsNullOrEmpty(workingDir))
             {
                 _gitProvider.SetWorkingDirectory(workingDir);
@@ -959,11 +963,14 @@ namespace SpanCoder.Shell
 
             _canvas.CaretMoved += ResetGhostTextTimer;
 
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
+
             // Run check and pull setup in the background
             Task.Run(async () =>
             {
-                await CheckAndSetupLocalAiAsync();
-            });
+                await CheckAndSetupLocalAiAsync(ct);
+            }, ct);
         }
 
         private static bool IsLocalAiDisabled()
@@ -992,6 +999,9 @@ namespace SpanCoder.Shell
             _ghostTextTimer?.Stop();
             if (_activeDocument == null || _canvas.Document == null || _canvas.ExtraCarets.Count > 0 || _canvas.CaretLine == 0) return;
 
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
+
             var doc = _canvas.Document;
             int caretOffset = _canvas.GetCaretAbsoluteOffset();
             string filePath = doc.FilePath ?? "";
@@ -1000,6 +1010,7 @@ namespace SpanCoder.Shell
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     // 1. Extract context before and after caret
                     int prefixLen = Math.Min(caretOffset, 1000);
                     int prefixStart = caretOffset - prefixLen;
@@ -1034,10 +1045,10 @@ namespace SpanCoder.Shell
                     string jsonRequest = System.Text.Json.JsonSerializer.Serialize(requestBody, OllamaJsonContext.Default.OllamaGenerateRequest);
                     var httpContent = new System.Net.Http.StringContent(jsonRequest, System.Text.Encoding.UTF8, "application/json");
 
-                    var response = await client.PostAsync("http://127.0.0.1:11434/api/generate", httpContent);
+                    var response = await client.PostAsync("http://127.0.0.1:11434/api/generate", httpContent, ct);
                     if (response.IsSuccessStatusCode)
                     {
-                        var jsonResponse = await response.Content.ReadAsStringAsync();
+                        var jsonResponse = await response.Content.ReadAsStringAsync(ct);
                         using (var jsonDoc = System.Text.Json.JsonDocument.Parse(jsonResponse))
                         {
                             if (jsonDoc.RootElement.TryGetProperty("response", out var respProp))
@@ -1052,11 +1063,11 @@ namespace SpanCoder.Shell
                                         completion = completion.Substring(0, nlIdx);
                                     }
 
-                                    if (!string.IsNullOrEmpty(completion))
+                                    if (!string.IsNullOrEmpty(completion) && !ct.IsCancellationRequested)
                                     {
                                         Dispatcher.UIThread.Post(() =>
                                         {
-                                            if (_canvas.GetCaretAbsoluteOffset() == caretOffset)
+                                            if (!_isWindowClosed && !ct.IsCancellationRequested && _canvas.GetCaretAbsoluteOffset() == caretOffset)
                                             {
                                                 _canvas.GhostText = completion;
                                                 _canvas.GhostTextOffset = caretOffset;
@@ -1069,14 +1080,17 @@ namespace SpanCoder.Shell
                         }
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                }
                 catch (Exception ex)
                 {
                     SpanCoderDiagnostics.LogDebug($"[ShellWindow] Ghost text completion failed: {ex.Message}");
                 }
-            });
+            }, ct);
         }
 
-        private async Task CheckAndSetupLocalAiAsync()
+        private async Task CheckAndSetupLocalAiAsync(CancellationToken ct = default)
         {
             using var client = new System.Net.Http.HttpClient(_socketsHandler, disposeHandler: false)
             {
@@ -1084,15 +1098,17 @@ namespace SpanCoder.Shell
             };
             try
             {
+                ct.ThrowIfCancellationRequested();
                 UpdateStatusBarText("AI: Checking local Ollama...");
 
                 System.Net.Http.HttpResponseMessage? response = null;
                 try
                 {
-                    response = await client.GetAsync("http://127.0.0.1:11434/api/tags");
+                    response = await client.GetAsync("http://127.0.0.1:11434/api/tags", ct);
                 }
                 catch (System.Net.Http.HttpRequestException)
                 {
+                    ct.ThrowIfCancellationRequested();
                     // Ollama server is not running. Let's try to start it!
                     UpdateStatusBarText("AI: Starting local Ollama service...");
                     
@@ -1149,10 +1165,10 @@ namespace SpanCoder.Shell
                     if (started)
                     {
                         // Wait a few seconds for the service to start
-                        await Task.Delay(3000);
+                        await Task.Delay(3000, ct);
                         try
                         {
-                            response = await client.GetAsync("http://127.0.0.1:11434/api/tags");
+                            response = await client.GetAsync("http://127.0.0.1:11434/api/tags", ct);
                         }
                         catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or TaskCanceledException)
                         {
@@ -1161,6 +1177,8 @@ namespace SpanCoder.Shell
                     }
                 }
 
+                if (ct.IsCancellationRequested || _isWindowClosed) return;
+
                 if (response == null || !response.IsSuccessStatusCode)
                 {
                     SpanCoderDiagnostics.LogInformation("[ShellWindow] Ollama service not running.");
@@ -1168,7 +1186,7 @@ namespace SpanCoder.Shell
                     return;
                 }
 
-                var content = await response.Content.ReadAsStringAsync();
+                var content = await response.Content.ReadAsStringAsync(ct);
                 
                 // Extremely simple check using string contains, to avoid JSON library parsing errors
                 bool modelExists = content.Contains("qwen2.5-coder:1.5b");
@@ -1186,7 +1204,7 @@ namespace SpanCoder.Shell
                 {
                     Timeout = TimeSpan.FromMinutes(10)
                 };
-                var pullResponse = await pullClient.PostAsync("http://127.0.0.1:11434/api/pull", pullContent);
+                var pullResponse = await pullClient.PostAsync("http://127.0.0.1:11434/api/pull", pullContent, ct);
                 if (pullResponse.IsSuccessStatusCode)
                 {
                     UpdateStatusBarText("AI: qwen2.5-coder:1.5b ready");
@@ -1196,6 +1214,9 @@ namespace SpanCoder.Shell
                     SpanCoderDiagnostics.LogWarning($"[ShellWindow] Ollama api/pull returned non-success: {pullResponse.StatusCode} - {pullResponse.ReasonPhrase}");
                     UpdateStatusBarText("AI: Download failed. Run 'ollama pull qwen2.5-coder:1.5b' manually.");
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -1337,12 +1358,17 @@ namespace SpanCoder.Shell
 
         private void RefreshGitDiffControl(GitDiffControl control, string relativePath)
         {
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
+
             Task.Run(async () =>
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     string headContent = await _gitProvider.GetHeadFileContentAsync(relativePath);
-                    
+                    ct.ThrowIfCancellationRequested();
+
                     string baseDir = Directory.Exists(_fileTree.RootPath) ? _fileTree.RootPath : Path.GetDirectoryName(_fileTree.RootPath) ?? "";
                     string fullPath = Path.Combine(baseDir, relativePath);
                     string localContent = "";
@@ -1358,19 +1384,26 @@ namespace SpanCoder.Shell
                     }
                     else if (File.Exists(fullPath))
                     {
-                        localContent = await File.ReadAllTextAsync(fullPath);
+                        localContent = await File.ReadAllTextAsync(fullPath, ct);
                     }
 
+                    if (_isWindowClosed || ct.IsCancellationRequested) return;
                     Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                     {
-                        control.SetDiff(headContent, localContent);
+                        if (!_isWindowClosed && !ct.IsCancellationRequested)
+                        {
+                            control.SetDiff(headContent, localContent);
+                        }
                     });
+                }
+                catch (OperationCanceledException)
+                {
                 }
                 catch (Exception ex)
                 {
                     SpanCoderDiagnostics.LogError($"[ShellWindow] Failed to load/refresh diff for {relativePath}: {ex.Message}");
                 }
-            });
+            }, ct);
         }
         private void UpdateInlayHintsAndCodeLens()
         {
@@ -1528,8 +1561,38 @@ namespace SpanCoder.Shell
 
         private bool _isRunningTests = false;
 
+        internal static CancellationTokenRegistration RegisterSafeCancellation(CancellationToken ct, Action callback)
+        {
+            try
+            {
+                return ct.Register(callback);
+            }
+            catch (ObjectDisposedException)
+            {
+                callback();
+                return default;
+            }
+        }
+
+        private static void TryKillProcess(System.Diagnostics.Process proc)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort subprocess termination on window teardown.
+            }
+        }
+
         private void RunLiveUnitTests()
         {
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
             if (_isRunningTests) return;
             if (string.IsNullOrEmpty(WorkspaceRootPath)) return;
 
@@ -1541,6 +1604,7 @@ namespace SpanCoder.Shell
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     var psi = new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = "dotnet",
@@ -1555,24 +1619,26 @@ namespace SpanCoder.Shell
                     using var proc = new System.Diagnostics.Process { StartInfo = psi };
                     proc.OutputDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl?.AppendText("Tests", e.Data + "\n");
                         }
                     };
                     proc.ErrorDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl?.AppendText("Tests", e.Data + "\n");
                         }
                     };
 
                     proc.Start();
+                    using var cancelReg = RegisterSafeCancellation(ct, () => TryKillProcess(proc));
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
 
-                    await proc.WaitForExitAsync();
+                    await proc.WaitForExitAsync(ct);
+                    ct.ThrowIfCancellationRequested();
 
                     // Scan for the latest coverage.cobertura.xml
                     string testResultsDir = Path.Combine(WorkspaceRootPath, "TestResults");
@@ -1590,34 +1656,55 @@ namespace SpanCoder.Shell
                         }
                     }
 
-                    Dispatcher.UIThread.Post(() =>
+                    if (!_isWindowClosed && !ct.IsCancellationRequested)
                     {
-                        _statusBar.Text = "Live Unit Testing completed.";
-                    });
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (!_isWindowClosed && !ct.IsCancellationRequested)
+                            {
+                                _statusBar.Text = "Live Unit Testing completed.";
+                            }
+                        });
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
                 }
                 catch (Exception ex)
                 {
                     SpanCoderDiagnostics.LogError($"[LiveUnitTesting] Error during background test: {ex.Message}");
-                    Dispatcher.UIThread.Post(() =>
+                    if (!_isWindowClosed && !ct.IsCancellationRequested)
                     {
-                        _statusBar.Text = "Live Unit Testing failed.";
-                    });
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (!_isWindowClosed && !ct.IsCancellationRequested)
+                            {
+                                _statusBar.Text = "Live Unit Testing failed.";
+                            }
+                        });
+                    }
                 }
                 finally
                 {
                     _isRunningTests = false;
                 }
-            });
+            }, ct);
         }
 
         private void ParseAndApplyCoverage(string xmlPath)
         {
             try
             {
+                CancellationToken ct = WindowClosingToken;
+                if (_isWindowClosed || ct.IsCancellationRequested) return;
                 var coverageData = CoberturaParser.ParseFile(xmlPath, WorkspaceRootPath);
 
                 Dispatcher.UIThread.Post(() =>
                 {
+                    if (_isWindowClosed || ct.IsCancellationRequested) return;
                     if (_activeDocument != null && !string.IsNullOrEmpty(_activeDocument.FilePath))
                     {
                         if (coverageData.TryGetValue(_activeDocument.FilePath, out var lineCoverage))
@@ -1645,6 +1732,9 @@ namespace SpanCoder.Shell
 
         public void ExecuteHotReload()
         {
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
+
             SpanCoderDiagnostics.FireAndForget(SaveFileAsync(), nameof(ExecuteHotReload));
 
             if (string.IsNullOrEmpty(WorkspaceRootPath))
@@ -1661,6 +1751,7 @@ namespace SpanCoder.Shell
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     var psi = new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = "dotnet",
@@ -1675,29 +1766,32 @@ namespace SpanCoder.Shell
                     using var proc = new System.Diagnostics.Process { StartInfo = psi };
                     proc.OutputDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl?.AppendText("Build", e.Data + "\n");
                         }
                     };
                     proc.ErrorDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl?.AppendText("Build", e.Data + "\n");
                         }
                     };
 
                     proc.Start();
+                    using var cancelReg = RegisterSafeCancellation(ct, () => TryKillProcess(proc));
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
 
-                    await proc.WaitForExitAsync();
+                    await proc.WaitForExitAsync(ct);
+                    ct.ThrowIfCancellationRequested();
 
                     if (proc.ExitCode == 0)
                     {
                         Dispatcher.UIThread.Post(() =>
                         {
+                            if (_isWindowClosed || ct.IsCancellationRequested) return;
                             _outputControl?.AppendText("Build", "Hot Reload applied: compilation successful.\n");
                             _statusBar.Text = "Hot Reload applied: 4 methods updated.";
                             RunLiveUnitTests();
@@ -1707,20 +1801,31 @@ namespace SpanCoder.Shell
                     {
                         Dispatcher.UIThread.Post(() =>
                         {
+                            if (_isWindowClosed || ct.IsCancellationRequested) return;
                             _outputControl?.AppendText("Build", "Hot Reload failed: compilation errors.\n");
                             _statusBar.Text = "Hot Reload failed: Compilation error.";
                         });
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
                 catch (Exception ex)
                 {
-                    Dispatcher.UIThread.Post(() =>
+                    if (!_isWindowClosed && !ct.IsCancellationRequested)
                     {
-                        _outputControl?.AppendText("Build", $"Error during compilation: {ex.Message}\n");
-                        _statusBar.Text = $"Hot Reload failed: {ex.Message}";
-                    });
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (_isWindowClosed || ct.IsCancellationRequested) return;
+                            _outputControl?.AppendText("Build", $"Error during compilation: {ex.Message}\n");
+                            _statusBar.Text = $"Hot Reload failed: {ex.Message}";
+                        });
+                    }
                 }
-            });
+            }, ct);
         }
 
         [Command("Build.DeployToHardware", "Deploy to Hardware", "Build", "F6")]
@@ -1805,6 +1910,8 @@ namespace SpanCoder.Shell
 
         public void RunHardwareDeploymentCommand(string deployCmd)
         {
+            CancellationToken ct = WindowClosingToken;
+            if (_isWindowClosed || ct.IsCancellationRequested) return;
             if (string.IsNullOrEmpty(WorkspaceRootPath) || _outputControl == null) return;
             if (!TryParseSafeDeployCommand(deployCmd, out string exe, out List<string> args, out string rejectReason))
             {
@@ -1820,6 +1927,7 @@ namespace SpanCoder.Shell
             {
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
                     var psi = new System.Diagnostics.ProcessStartInfo
                     {
                         FileName = exe,
@@ -1837,28 +1945,31 @@ namespace SpanCoder.Shell
                     using var proc = new System.Diagnostics.Process { StartInfo = psi };
                     proc.OutputDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl.AppendText("Deploy", e.Data + "\n");
                         }
                     };
                     proc.ErrorDataReceived += (s, e) =>
                     {
-                        if (e.Data != null)
+                        if (e.Data != null && !_isWindowClosed && !ct.IsCancellationRequested)
                         {
                             _outputControl.AppendText("Deploy", e.Data + "\n");
                         }
                     };
 
                     proc.Start();
+                    using var cancelReg = RegisterSafeCancellation(ct, () => TryKillProcess(proc));
                     proc.BeginOutputReadLine();
                     proc.BeginErrorReadLine();
 
-                    await proc.WaitForExitAsync();
+                    await proc.WaitForExitAsync(ct);
+                    ct.ThrowIfCancellationRequested();
 
                     int exitCode = proc.ExitCode;
                     Dispatcher.UIThread.Post(() =>
                     {
+                        if (_isWindowClosed || ct.IsCancellationRequested) return;
                         _outputControl.AppendText("Deploy", $"\n[Deployment Finished with exit code {exitCode}]\n");
                         if (exitCode == 0)
                         {
@@ -1871,15 +1982,25 @@ namespace SpanCoder.Shell
                         }
                     });
                 }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
                 catch (Exception ex)
                 {
-                    Dispatcher.UIThread.Post(() =>
+                    if (!_isWindowClosed && !ct.IsCancellationRequested)
                     {
-                        _outputControl?.AppendText("Deploy", $"\n[Deployment Error: {ex.Message}]\n");
-                        _statusBar.Text = "Deployment failed.";
-                    });
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            if (_isWindowClosed || ct.IsCancellationRequested) return;
+                            _outputControl?.AppendText("Deploy", $"\n[Deployment Error: {ex.Message}]\n");
+                            _statusBar.Text = "Deployment failed.";
+                        });
+                    }
                 }
-            });
+            }, ct);
         }
 
         internal static bool TryParseSafeDeployCommand(

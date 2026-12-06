@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using SpanCoder.Contracts;
 
@@ -9,6 +11,126 @@ namespace SpanCoder.Engine
 {
     public partial class EngineHost
     {
+        private sealed class LspExtensionSlot
+        {
+            private readonly EngineHost _host;
+            private readonly string _extension;
+            private readonly string _initialFilePath;
+            private readonly Lazy<Task<LspClient?>> _clientTask;
+            private readonly Channel<Func<LspClient?, CancellationToken, Task>> _queue;
+            private readonly Task _pumpTask;
+
+            public LspExtensionSlot(EngineHost host, string extension, string initialFilePath)
+            {
+                _host = host;
+                _extension = extension;
+                _initialFilePath = initialFilePath;
+                _clientTask = new Lazy<Task<LspClient?>>(
+                    () => Task.Run(() => _host.CreateAndStartLspClientAsync(_extension, _initialFilePath, _host._cts.Token), _host._cts.Token),
+                    LazyThreadSafetyMode.ExecutionAndPublication);
+                _queue = Channel.CreateUnbounded<Func<LspClient?, CancellationToken, Task>>(new UnboundedChannelOptions
+                {
+                    SingleReader = true,
+                    SingleWriter = false
+                });
+                _pumpTask = Task.Run(() => RunPumpAsync(_host._cts.Token));
+            }
+
+            public void Enqueue(Func<LspClient?, CancellationToken, Task> work)
+            {
+                if (_host._stopped || _host._cts.IsCancellationRequested)
+                    return;
+
+                _queue.Writer.TryWrite(work);
+            }
+
+            public async Task<LspClient?> WaitForReadyClientAsync(CancellationToken ct)
+            {
+                if (_host._stopped || ct.IsCancellationRequested)
+                    return null;
+
+                var tcs = new TaskCompletionSource<LspClient?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+
+                if (!_queue.Writer.TryWrite((client, _) =>
+                {
+                    tcs.TrySetResult(client);
+                    return Task.CompletedTask;
+                }))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return await tcs.Task.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+            }
+
+            public void StopAndWait(int timeoutMs)
+            {
+                _queue.Writer.TryComplete();
+                while (_queue.Reader.TryRead(out _)) { }
+
+                var pending = new List<Task>(2) { _pumpTask };
+                if (_clientTask.IsValueCreated)
+                {
+                    pending.Add(_clientTask.Value);
+                }
+
+                try
+                {
+                    Task.WhenAll(pending).Wait(timeoutMs);
+                }
+                catch (AggregateException)
+                {
+                }
+            }
+
+            private async Task RunPumpAsync(CancellationToken ct)
+            {
+                try
+                {
+                    var reader = _queue.Reader;
+                    while (await reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                    {
+                        while (reader.TryRead(out var work))
+                        {
+                            if (ct.IsCancellationRequested || _host._stopped)
+                                return;
+
+                            LspClient? client = null;
+                            try
+                            {
+                                client = await _clientTask.Value.ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                return;
+                            }
+                            catch (Exception ex)
+                            {
+                                SpanCoderDiagnostics.LogError($"[EngineHost] Async LSP initialization failed for '{_extension}': {ex.Message}", ex);
+                            }
+
+                            await work(client, ct).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[EngineHost] LSP slot pump error for '{_extension}': {ex.Message}", ex);
+                }
+            }
+        }
+
         private static string FindWorkspacePath(string filePath)
         {
             try
@@ -33,15 +155,99 @@ namespace SpanCoder.Engine
             return Path.GetDirectoryName(filePath) ?? Environment.CurrentDirectory;
         }
 
-        private LspClient GetOrCreateLspClient(string filePath)
+        private static string NormalizeLspExtension(string filePath)
         {
-            string ext = Path.GetExtension(filePath).ToLower();
-            if (string.IsNullOrEmpty(ext)) ext = ".cs";
+            string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            return string.IsNullOrEmpty(ext) ? ".cs" : ext;
+        }
 
-            return _lspClients.GetOrAdd(ext, e =>
+        private LspExtensionSlot? GetOrCreateLspSlot(string filePath)
+        {
+            if (_stopped || _cts.IsCancellationRequested)
+                return null;
+
+            string ext = NormalizeLspExtension(filePath);
+            lock (_lspLifecycleLock)
+            {
+                if (_stopped || _cts.IsCancellationRequested)
+                    return null;
+
+                return _lspSlots.GetOrAdd(ext, e => new LspExtensionSlot(this, e, filePath));
+            }
+        }
+
+        private void StopLspSlots()
+        {
+            LspExtensionSlot[] slots;
+            lock (_lspLifecycleLock)
+            {
+                slots = new LspExtensionSlot[_lspSlots.Count];
+                int idx = 0;
+                foreach (var s in _lspSlots.Values)
+                {
+                    slots[idx++] = s;
+                }
+            }
+
+            foreach (var slot in slots)
+            {
+                slot.StopAndWait(2000);
+            }
+            _lspSlots.Clear();
+        }
+
+        private void EnqueueLspDidOpen(string filePath, string initialText)
+        {
+            var slot = GetOrCreateLspSlot(filePath);
+            slot?.Enqueue((client, ct) =>
+            {
+                if (client != null && !ct.IsCancellationRequested)
+                {
+                    client.NotifyDidOpen(filePath, initialText);
+                }
+                return Task.CompletedTask;
+            });
+        }
+
+        private void EnqueueLspDidChange(Document doc, LspContentChange[] changes)
+        {
+            var slot = GetOrCreateLspSlot(doc.FilePath);
+            slot?.Enqueue(async (client, ct) =>
+            {
+                if (client == null || ct.IsCancellationRequested)
+                    return;
+
+                if (await client.GetSupportsIncrementalSyncAsync(ct).ConfigureAwait(false))
+                {
+                    client.NotifyDidChangeIncremental(doc.FilePath, changes);
+                }
+                else if (!ct.IsCancellationRequested)
+                {
+                    NotifyLspFullDocumentPooled(client, doc);
+                }
+            });
+        }
+
+        private LspClient? GetOrCreateLspClient(string filePath)
+        {
+            return GetOrCreateLspClientAsync(filePath, _cts.Token).GetAwaiter().GetResult();
+        }
+
+        private Task<LspClient?> GetOrCreateLspClientAsync(string filePath, CancellationToken ct)
+        {
+            var slot = GetOrCreateLspSlot(filePath);
+            return slot == null ? Task.FromResult<LspClient?>(null) : slot.WaitForReadyClientAsync(ct);
+        }
+
+        private Task<LspClient?> CreateAndStartLspClientAsync(string ext, string filePath, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested || _stopped)
+                return Task.FromResult<LspClient?>(null);
+
+            var client = _lspClients.GetOrAdd(ext, e =>
             {
                 string workspacePath = FindWorkspacePath(filePath);
-                var client = new LspClient(workspacePath, HandleLspDiagnostics);
+                var created = new LspClient(workspacePath, HandleLspDiagnostics);
 
                 string executable = "";
                 string arguments = "";
@@ -100,9 +306,231 @@ namespace SpanCoder.Engine
                     }
                 }
 
-                client.Start(executable, arguments);
-                return client;
+                if (!ct.IsCancellationRequested && !_stopped)
+                {
+                    created.Start(executable, arguments);
+                }
+
+                if (ct.IsCancellationRequested || _stopped)
+                {
+                    created.Dispose();
+                }
+
+                return created;
             });
+
+            if (ct.IsCancellationRequested || _stopped)
+            {
+                client.Dispose();
+                return Task.FromResult<LspClient?>(null);
+            }
+
+            return Task.FromResult<LspClient?>(client);
+        }
+
+        private static readonly string[] AllowedDebuggerNames =
+        {
+            "gdb",
+            "gdb-multiarch",
+            "lldb",
+            "lldb-mi",
+            "netcoredbg",
+            "arm-none-eabi-gdb"
+        };
+
+        private static readonly string[] DisallowedDebuggerShellNames =
+        {
+            "cmd", "powershell", "pwsh", "sh", "bash", "zsh", "wsl"
+        };
+
+        private static readonly char[] DisallowedDebuggerChars =
+        {
+            '&', '|', ';', '$', '`', '>', '<', '(', ')', '"', '\'', '\r', '\n', '\0', '?', '*', '^', '%'
+        };
+
+        public static bool IsSafeDebuggerPath(string? gdbPath, string? workspaceRoot, out string rejectionReason)
+        {
+            if (string.IsNullOrWhiteSpace(gdbPath))
+            {
+                rejectionReason = "Debugger path cannot be empty.";
+                return false;
+            }
+
+            if (gdbPath.IndexOfAny(DisallowedDebuggerChars) >= 0)
+            {
+                rejectionReason = "Debugger path contains disallowed shell metacharacters.";
+                return false;
+            }
+
+            bool hasPathSeparator = gdbPath.IndexOfAny(new[] { '/', '\\', ':' }) >= 0;
+            if (!hasPathSeparator)
+            {
+                string bareName = gdbPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    ? gdbPath.Substring(0, gdbPath.Length - 4)
+                    : gdbPath;
+
+                foreach (var allowed in AllowedDebuggerNames)
+                {
+                    if (bareName.Equals(allowed, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejectionReason = "";
+                        return true;
+                    }
+                }
+
+                rejectionReason = $"Debugger command '{gdbPath}' is not in the allowed debugger list.";
+                return false;
+            }
+
+            if (!Path.IsPathRooted(gdbPath))
+            {
+                rejectionReason = "Relative debugger paths are not permitted in spancoder_debug.json.";
+                return false;
+            }
+
+            string normalizedInput = gdbPath.Replace('\\', '/');
+            foreach (string segment in normalizedInput.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (segment == "..")
+                {
+                    rejectionReason = "Parent directory traversal ('..') is not permitted in debugger path.";
+                    return false;
+                }
+            }
+
+            string canonicalTarget;
+            try
+            {
+                canonicalTarget = AiToolsRegistry.ResolveCanonicalPath(gdbPath);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or IOException)
+            {
+                rejectionReason = $"Failed to resolve debugger path: {ex.Message}";
+                return false;
+            }
+
+            string fileNameNoExt = Path.GetFileNameWithoutExtension(canonicalTarget);
+            foreach (var shellName in DisallowedDebuggerShellNames)
+            {
+                if (fileNameNoExt.Equals(shellName, StringComparison.OrdinalIgnoreCase))
+                {
+                    rejectionReason = $"Shell executable '{fileNameNoExt}' is not permitted as a debugger.";
+                    return false;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(workspaceRoot))
+            {
+                try
+                {
+                    string canonicalRoot = Path.TrimEndingDirectorySeparator(AiToolsRegistry.ResolveCanonicalPath(workspaceRoot));
+                    string normalizedTarget = Path.TrimEndingDirectorySeparator(canonicalTarget);
+                    StringComparison cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    string prefix = canonicalRoot.EndsWith(Path.DirectorySeparatorChar)
+                        ? canonicalRoot
+                        : canonicalRoot + Path.DirectorySeparatorChar;
+
+                    if (normalizedTarget.Equals(canonicalRoot, cmp) || normalizedTarget.StartsWith(prefix, cmp))
+                    {
+                        rejectionReason = "Workspace-local debugger executables are not permitted.";
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or ArgumentException or IOException)
+                {
+                    rejectionReason = $"Failed to validate workspace boundary: {ex.Message}";
+                    return false;
+                }
+            }
+
+            rejectionReason = "";
+            return true;
+        }
+
+        private void ApplyRenameEditsOnWorker(
+            int requestDocId,
+            int requestOffset,
+            LspClient.LspTextEdit[] edits)
+        {
+            var groupEdits = new Dictionary<Document, List<LspClient.LspTextEdit>>();
+            foreach (var edit in edits)
+            {
+                Document? targetDoc = null;
+                foreach (var d in _documents.Values)
+                {
+                    if (d.FilePath.Equals(edit.FilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetDoc = d;
+                        break;
+                    }
+                }
+                if (targetDoc != null)
+                {
+                    if (!groupEdits.TryGetValue(targetDoc, out var list))
+                    {
+                        list = new List<LspClient.LspTextEdit>();
+                        groupEdits[targetDoc] = list;
+                    }
+                    list.Add(edit);
+                }
+            }
+
+            bool success = true;
+            try
+            {
+                foreach (var kvp in groupEdits)
+                {
+                    var targetDoc = kvp.Key;
+                    var docEdits = kvp.Value;
+
+                    // Sort descending by StartLine, then StartCharacter to safely apply edits
+                    docEdits.Sort((a, b) =>
+                    {
+                        if (a.StartLine != b.StartLine)
+                            return b.StartLine.CompareTo(a.StartLine);
+                        return b.StartCharacter.CompareTo(a.StartCharacter);
+                    });
+
+                    var renameChanges = new LspContentChange[docEdits.Count];
+                    for (int i = 0; i < docEdits.Count; i++)
+                    {
+                        var edit = docEdits[i];
+                        long startLineStart = targetDoc.GetLineStart(edit.StartLine);
+                        int startAbs = (int)startLineStart + edit.StartCharacter;
+                        long endLineStart = targetDoc.GetLineStart(edit.EndLine);
+                        int endAbs = (int)endLineStart + edit.EndCharacter;
+
+                        renameChanges[i] = new LspContentChange(edit.StartLine, edit.StartCharacter, edit.EndLine, edit.EndCharacter, edit.NewText);
+
+                        int delLen = endAbs - startAbs;
+                        if (delLen > 0)
+                        {
+                            targetDoc.Delete(startAbs, delLen);
+                        }
+                        if (edit.NewText.Length > 0)
+                        {
+                            targetDoc.Insert(startAbs, edit.NewText);
+                        }
+
+                        byte[] docChangedBuffer = new byte[BinaryMessageSerializer.HeaderSize + 8 + edit.NewText.Length * 2];
+                        BinaryMessageSerializer.WriteDocumentChanged(docChangedBuffer, targetDoc.Id, startAbs, edit.NewText.Length, delLen, edit.NewText);
+                        MessageReceived?.Invoke(docChangedBuffer);
+                    }
+
+                    EnqueueLspDidChange(targetDoc, renameChanges);
+                }
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogError($"[EngineHost] Error applying rename edits: {ex.Message}");
+                success = false;
+            }
+
+            byte[] respBuffer = new byte[BinaryMessageSerializer.HeaderSize + 1];
+            int respLen = BinaryMessageSerializer.WriteRenameResponse(respBuffer, requestDocId, requestOffset, success);
+            byte[] finalResp = new byte[respLen];
+            Array.Copy(respBuffer, 0, finalResp, 0, respLen);
+            MessageReceived?.Invoke(finalResp);
         }
 
         private void HandleLspDiagnostics(string filePath, DiagnosticItem[] rawDiagnostics)
@@ -124,47 +552,66 @@ namespace SpanCoder.Engine
                 return;
             }
 
+            int lineCount = doc.GetLineCount();
+            if (lineCount <= 0)
+                return;
+
             Log($"HandleLspDiagnostics: Document found, docId={doc.Id}. Translating coordinates...");
-            var translated = new DiagnosticItem[rawDiagnostics.Length];
-            for (int i = 0; i < rawDiagnostics.Length; i++)
+            try
             {
-                var raw = rawDiagnostics[i];
-                int startLine = raw.StartOffset; // temp: line
-                int startChar = raw.EndOffset; // temp: char
-
-                int colon1 = raw.Message.IndexOf(':');
-                int colon2 = raw.Message.IndexOf(':', colon1 + 1);
-                int endLine = int.Parse(raw.Message.Substring(0, colon1));
-                int endChar = int.Parse(raw.Message.Substring(colon1 + 1, colon2 - colon1 - 1));
-                string msg = raw.Message.Substring(colon2 + 1);
-
-                long lineStart = doc.GetLineStart(startLine);
-                int startAbs = (int)lineStart + startChar;
-
-                long endLineStart = doc.GetLineStart(endLine);
-                int endAbs = (int)endLineStart + endChar;
-
-                translated[i] = new DiagnosticItem
+                var translated = new DiagnosticItem[rawDiagnostics.Length];
+                for (int i = 0; i < rawDiagnostics.Length; i++)
                 {
-                    StartOffset = startAbs,
-                    EndOffset = endAbs,
-                    Severity = raw.Severity,
-                    Message = msg
-                };
-            }
+                    var raw = rawDiagnostics[i];
+                    int startLine = Math.Clamp(raw.StartOffset, 0, lineCount - 1); // temp: line
+                    int startChar = Math.Max(0, raw.EndOffset); // temp: char
 
-            int sizeNeeded = BinaryMessageSerializer.HeaderSize + sizeof(int);
-            for (int i = 0; i < translated.Length; i++)
+                    int colon1 = raw.Message.IndexOf(':');
+                    int colon2 = colon1 >= 0 ? raw.Message.IndexOf(':', colon1 + 1) : -1;
+                    if (colon1 <= 0 || colon2 <= colon1 ||
+                        !int.TryParse(raw.Message.AsSpan(0, colon1), out int parsedEndLine) ||
+                        !int.TryParse(raw.Message.AsSpan(colon1 + 1, colon2 - colon1 - 1), out int parsedEndChar))
+                    {
+                        translated[i] = raw;
+                        continue;
+                    }
+
+                    int endLine = Math.Clamp(parsedEndLine, 0, lineCount - 1);
+                    int endChar = Math.Max(0, parsedEndChar);
+                    string msg = raw.Message.Substring(colon2 + 1);
+
+                    long lineStart = doc.GetLineStart(startLine);
+                    int startAbs = (int)lineStart + startChar;
+
+                    long endLineStart = doc.GetLineStart(endLine);
+                    int endAbs = (int)endLineStart + endChar;
+
+                    translated[i] = new DiagnosticItem
+                    {
+                        StartOffset = startAbs,
+                        EndOffset = endAbs,
+                        Severity = raw.Severity,
+                        Message = msg
+                    };
+                }
+
+                int sizeNeeded = BinaryMessageSerializer.HeaderSize + sizeof(int);
+                for (int i = 0; i < translated.Length; i++)
+                {
+                    sizeNeeded += sizeof(int) * 3 + translated[i].Message.Length * sizeof(char);
+                }
+
+                byte[] sendBuffer = new byte[sizeNeeded + 64];
+                int len = BinaryMessageSerializer.WriteDiagnosticsReport(sendBuffer, doc.Id, translated);
+
+                byte[] finalBuffer = new byte[len];
+                Array.Copy(sendBuffer, 0, finalBuffer, 0, len);
+                MessageReceived?.Invoke(finalBuffer);
+            }
+            catch (Exception ex) when (ex is ArgumentOutOfRangeException or FormatException or ObjectDisposedException)
             {
-                sizeNeeded += sizeof(int) * 3 + translated[i].Message.Length * sizeof(char);
+                SpanCoderDiagnostics.LogDebug($"[EngineHost] Skipped diagnostics translation during edit/shutdown: {ex.Message}");
             }
-
-            byte[] sendBuffer = new byte[sizeNeeded + 64];
-            int len = BinaryMessageSerializer.WriteDiagnosticsReport(sendBuffer, doc.Id, translated);
-
-            byte[] finalBuffer = new byte[len];
-            Array.Copy(sendBuffer, 0, finalBuffer, 0, len);
-            MessageReceived?.Invoke(finalBuffer);
         }
 
         private void HandleLspDapMessage(MessageHeader header, ReadOnlySpan<byte> message)
@@ -181,7 +628,12 @@ namespace SpanCoder.Engine
 
                             Task.Run(async () =>
                             {
-                                var items = await GetOrCreateLspClient(doc.FilePath).RequestCompletionAsync(doc.FilePath, line, character);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var items = await lspClient.RequestCompletionAsync(doc.FilePath, line, character).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
                                 int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int);
                                 for (int i = 0; i < items.Length; i++)
                                     respLen += sizeof(int) * 2 + (items[i].Label.Length + items[i].Detail.Length) * sizeof(char);
@@ -191,7 +643,7 @@ namespace SpanCoder.Engine
                                 byte[] finalBuffer = new byte[len];
                                 Array.Copy(buffer, 0, finalBuffer, 0, len);
                                 MessageReceived?.Invoke(finalBuffer);
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -206,20 +658,40 @@ namespace SpanCoder.Engine
 
                             Task.Run(async () =>
                             {
-                                var hover = await GetOrCreateLspClient(doc.FilePath).RequestHoverAsync(doc.FilePath, line, character);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var hover = await lspClient.RequestHoverAsync(doc.FilePath, line, character).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
+                                if (!_documents.TryGetValue(docId, out var currentDoc))
+                                    return;
+
                                 if (hover != null)
                                 {
-                                    long startLineStart = doc.GetLineStart(hover.Value.Line);
-                                    int startAbs = (int)startLineStart + hover.Value.StartChar;
-                                    int endAbs = (int)startLineStart + hover.Value.EndChar;
+                                    try
+                                    {
+                                        int lineCount = currentDoc.GetLineCount();
+                                        if (lineCount <= 0) return;
 
-                                    string contents = hover.Value.Contents;
-                                    int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int) * 3 + contents.Length * sizeof(char);
-                                    byte[] buffer = new byte[respLen + 64];
-                                    int len = BinaryMessageSerializer.WriteHoverResponse(buffer, docId, offset, startAbs, endAbs, contents);
-                                    byte[] finalBuffer = new byte[len];
-                                    Array.Copy(buffer, 0, finalBuffer, 0, len);
-                                    MessageReceived?.Invoke(finalBuffer);
+                                        int clampedLine = Math.Clamp(hover.Value.Line, 0, lineCount - 1);
+                                        long startLineStart = currentDoc.GetLineStart(clampedLine);
+                                        int docLen = currentDoc.Length;
+                                        int startAbs = Math.Clamp((int)startLineStart + Math.Max(0, hover.Value.StartChar), 0, docLen);
+                                        int endAbs = Math.Clamp((int)startLineStart + Math.Max(0, hover.Value.EndChar), startAbs, docLen);
+
+                                        string contents = hover.Value.Contents;
+                                        int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int) * 3 + contents.Length * sizeof(char);
+                                        byte[] buffer = new byte[respLen + 64];
+                                        int len = BinaryMessageSerializer.WriteHoverResponse(buffer, docId, offset, startAbs, endAbs, contents);
+                                        byte[] finalBuffer = new byte[len];
+                                        Array.Copy(buffer, 0, finalBuffer, 0, len);
+                                        MessageReceived?.Invoke(finalBuffer);
+                                    }
+                                    catch (Exception ex) when (ex is ArgumentOutOfRangeException or ObjectDisposedException)
+                                    {
+                                        SpanCoderDiagnostics.LogDebug($"[EngineHost] Hover skipped due to concurrent close/edit: {ex.Message}");
+                                    }
                                 }
                                 else
                                 {
@@ -230,7 +702,7 @@ namespace SpanCoder.Engine
                                     Array.Copy(buffer, 0, finalBuffer, 0, len);
                                     MessageReceived?.Invoke(finalBuffer);
                                 }
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -245,7 +717,12 @@ namespace SpanCoder.Engine
 
                             Task.Run(async () =>
                             {
-                                var definition = await GetOrCreateLspClient(doc.FilePath).RequestDefinitionAsync(doc.FilePath, line, character);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var definition = await lspClient.RequestDefinitionAsync(doc.FilePath, line, character).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
                                 if (definition != null)
                                 {
                                     string targetPath = definition.Value.FilePath;
@@ -268,7 +745,7 @@ namespace SpanCoder.Engine
                                     Array.Copy(buffer, 0, finalBuffer, 0, len);
                                     MessageReceived?.Invoke(finalBuffer);
                                 }
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -283,7 +760,12 @@ namespace SpanCoder.Engine
 
                             Task.Run(async () =>
                             {
-                                var items = await GetOrCreateLspClient(doc.FilePath).RequestReferencesAsync(doc.FilePath, line, character);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var items = await lspClient.RequestReferencesAsync(doc.FilePath, line, character).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
                                 int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int);
                                 for (int i = 0; i < items.Length; i++)
                                     respLen += sizeof(int) + items[i].FilePath.Length * sizeof(char) + sizeof(int) + sizeof(int);
@@ -293,7 +775,7 @@ namespace SpanCoder.Engine
                                 byte[] finalBuffer = new byte[len];
                                 Array.Copy(buffer, 0, finalBuffer, 0, len);
                                 MessageReceived?.Invoke(finalBuffer);
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -307,101 +789,15 @@ namespace SpanCoder.Engine
 
                             Task.Run(async () =>
                             {
-                                var edits = await GetOrCreateLspClient(doc.FilePath).RequestRenameAsync(doc.FilePath, line, character, newName);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
 
-                                // Group edits by document
-                                var groupEdits = new Dictionary<Document, List<LspClient.LspTextEdit>>();
-                                foreach (var edit in edits)
-                                {
-                                    Document? targetDoc = null;
-                                    foreach (var d in _documents.Values)
-                                    {
-                                        if (d.FilePath.Equals(edit.FilePath, StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            targetDoc = d;
-                                            break;
-                                        }
-                                    }
-                                    if (targetDoc != null)
-                                    {
-                                        if (!groupEdits.TryGetValue(targetDoc, out var list))
-                                        {
-                                            list = new List<LspClient.LspTextEdit>();
-                                            groupEdits[targetDoc] = list;
-                                        }
-                                        list.Add(edit);
-                                    }
-                                }
+                                var edits = await lspClient.RequestRenameAsync(doc.FilePath, line, character, newName).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
 
-                                bool success = true;
-                                try
-                                {
-                                    foreach (var kvp in groupEdits)
-                                    {
-                                        var targetDoc = kvp.Key;
-                                        var docEdits = kvp.Value;
-
-                                        // Sort descending by StartLine, then StartCharacter to safely apply edits
-                                        docEdits.Sort((a, b) =>
-                                        {
-                                            if (a.StartLine != b.StartLine)
-                                                return b.StartLine.CompareTo(a.StartLine);
-                                            return b.StartCharacter.CompareTo(a.StartCharacter);
-                                        });
-
-                                        foreach (var edit in docEdits)
-                                        {
-                                            long startLineStart = targetDoc.GetLineStart(edit.StartLine);
-                                            int startAbs = (int)startLineStart + edit.StartCharacter;
-                                            long endLineStart = targetDoc.GetLineStart(edit.EndLine);
-                                            int endAbs = (int)endLineStart + edit.EndCharacter;
-
-                                            int delLen = endAbs - startAbs;
-                                            if (delLen > 0)
-                                            {
-                                                targetDoc.Delete(startAbs, delLen);
-                                            }
-                                            if (edit.NewText.Length > 0)
-                                            {
-                                                targetDoc.Insert(startAbs, edit.NewText);
-                                            }
-
-                                            // Broadcast DocumentChanged message to update the shell UI
-                                            byte[] docChangedBuffer = new byte[BinaryMessageSerializer.HeaderSize + 8 + edit.NewText.Length * 2];
-                                            BinaryMessageSerializer.WriteDocumentChanged(docChangedBuffer, targetDoc.Id, startAbs, edit.NewText.Length, delLen, edit.NewText);
-                                            MessageReceived?.Invoke(docChangedBuffer);
-                                        }
-
-                                        // Notify LSP client of the updated document text (incremental when supported)
-                                        var targetLspClient = GetOrCreateLspClient(targetDoc.FilePath);
-                                        if (targetLspClient.SupportsIncrementalSync)
-                                        {
-                                            var renameChanges = new LspContentChange[docEdits.Count];
-                                            for (int i = 0; i < docEdits.Count; i++)
-                                            {
-                                                var ed = docEdits[i];
-                                                renameChanges[i] = new LspContentChange(ed.StartLine, ed.StartCharacter, ed.EndLine, ed.EndCharacter, ed.NewText);
-                                            }
-                                            targetLspClient.NotifyDidChangeIncremental(targetDoc.FilePath, renameChanges);
-                                        }
-                                        else
-                                        {
-                                            NotifyLspFullDocumentPooled(targetLspClient, targetDoc);
-                                        }
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    SpanCoderDiagnostics.LogError($"[EngineHost] Error applying rename edits: {ex.Message}");
-                                    success = false;
-                                }
-
-                                byte[] respBuffer = new byte[BinaryMessageSerializer.HeaderSize + 1];
-                                int respLen = BinaryMessageSerializer.WriteRenameResponse(respBuffer, docId, offset, success);
-                                byte[] finalResp = new byte[respLen];
-                                Array.Copy(respBuffer, 0, finalResp, 0, respLen);
-                                MessageReceived?.Invoke(finalResp);
-                            });
+                                // Marshal document mutations onto EngineHost.Worker so all Document edits remain serialized
+                                EnqueueWorkerAction(() => ApplyRenameEditsOnWorker(docId, offset, edits));
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -413,7 +809,12 @@ namespace SpanCoder.Engine
                         {
                             Task.Run(async () =>
                             {
-                                var items = await GetOrCreateLspClient(doc.FilePath).RequestDocumentSymbolsAsync(doc.FilePath);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var items = await lspClient.RequestDocumentSymbolsAsync(doc.FilePath).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
                                 int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int);
                                 for (int i = 0; i < items.Length; i++)
                                 {
@@ -427,7 +828,7 @@ namespace SpanCoder.Engine
                                 byte[] finalBuffer = new byte[len];
                                 Array.Copy(buffer, 0, finalBuffer, 0, len);
                                 MessageReceived?.Invoke(finalBuffer);
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -439,14 +840,19 @@ namespace SpanCoder.Engine
                         {
                             Task.Run(async () =>
                             {
-                                var items = await GetOrCreateLspClient(doc.FilePath).RequestFoldingRangesAsync(doc.FilePath);
+                                var lspClient = await GetOrCreateLspClientAsync(doc.FilePath, _cts.Token).ConfigureAwait(false);
+                                if (lspClient == null || _cts.IsCancellationRequested) return;
+
+                                var items = await lspClient.RequestFoldingRangesAsync(doc.FilePath).ConfigureAwait(false);
+                                if (_cts.IsCancellationRequested) return;
+
                                 int respLen = BinaryMessageSerializer.HeaderSize + sizeof(int) + items.Length * sizeof(int) * 2;
                                 byte[] buffer = new byte[respLen + 64];
                                 int len = BinaryMessageSerializer.WriteFoldingRangeResponse(buffer, docId, items);
                                 byte[] finalBuffer = new byte[len];
                                 Array.Copy(buffer, 0, finalBuffer, 0, len);
                                 MessageReceived?.Invoke(finalBuffer);
-                            });
+                            }, _cts.Token);
                         }
                         break;
                     }
@@ -553,7 +959,21 @@ namespace SpanCoder.Engine
                         if (debugType.Equals("silicon", StringComparison.OrdinalIgnoreCase))
                         {
                             string targetProgram = string.IsNullOrEmpty(customProgram) ? programPath : customProgram;
-                            if (LspClient.IsCommandOnPath(gdbPath))
+                            string? workspaceForValidation = debugConfigPath != null
+                                ? Path.GetDirectoryName(debugConfigPath)
+                                : FindWorkspacePath(programPath);
+
+                            if (!IsSafeDebuggerPath(gdbPath, workspaceForValidation, out string rejectReason))
+                            {
+                                string reason = $"Rejected unsafe debugger path '{gdbPath}': {rejectReason}";
+                                SpanCoderDiagnostics.LogError($"[EngineHost] {reason}");
+                                _dapClient.Dispose();
+                                _dapClient = null;
+                                byte[] errBuf = new byte[BinaryMessageSerializer.HeaderSize + 12 + reason.Length * 2];
+                                int errLen = BinaryMessageSerializer.WriteDebugStoppedEvent(errBuf, docId, 0, 0, reason);
+                                MessageReceived?.Invoke(errBuf[..errLen]);
+                            }
+                            else if (LspClient.IsCommandOnPath(gdbPath))
                             {
                                 executable = gdbPath;
                                 arguments = "--interpreter=dap";

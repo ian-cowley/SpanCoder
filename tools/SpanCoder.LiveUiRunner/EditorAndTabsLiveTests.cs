@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
 namespace SpanCoder.LiveUiRunner
@@ -21,6 +23,7 @@ namespace SpanCoder.LiveUiRunner
         private const ushort VK_F = 0x46;
         private const ushort VK_H = 0x48;
         private const ushort VK_P = 0x50;
+        private const ushort VK_S = 0x53;
         private const ushort VK_V = 0x56;
         private const ushort VK_X = 0x58;
         private const ushort VK_Y = 0x59;
@@ -483,6 +486,89 @@ namespace SpanCoder.LiveUiRunner
                 OpenFile(ctx, "Program.cs");
                 ctx.EnsureTrue(ctx.FindByAutomationId(ctx.MainWindow, "Editor.Tab.Program.cs", 3000) != null,
                     "Expected Program.cs to reopen cleanly");
+                ctx.AssertResponsive();
+                return null;
+            });
+
+            // E15: Typing and saving at offset 0 (Line 1, Col 1) preserves full multi-line file on disk
+            ctx.RunScenario("E15_OffsetZeroEdit_PreservesFullFileOnSave", () =>
+            {
+                string notesPath = Path.Combine(ctx.WorkspaceDir, "notes.md");
+                ctx.EnsureTrue(File.Exists(notesPath), $"Expected workspace file '{notesPath}' to exist");
+                string originalContent = File.ReadAllText(notesPath);
+                ctx.EnsureTrue(originalContent.Contains('\n'), "Expected multi-line notes.md for offset-0 regression check");
+
+                OpenFile(ctx, "notes.md");
+                RequireByAutomationId(ctx, "Editor.Tab.notes.md", 3000);
+                var canvas = RequireByAutomationId(ctx, "Editor.Canvas");
+                ctx.ClickElement(canvas);
+
+                // Navigate to offset 0 (Line 1, Col 1)
+                ctx.SendKey(VK_HOME, ctrl: true);
+                ctx.Sleep(150);
+                string startStatus = ReadStatusBar(ctx);
+                ctx.EnsureTrue(startStatus.Contains("Line: 1, Col: 1", StringComparison.Ordinal),
+                    $"Expected Ctrl+Home -> Line: 1, Col: 1 before offset-0 insert, got '{startStatus}'");
+
+                const string prefix = "<!-- offset0 -->";
+                ctx.SendText(prefix);
+
+                bool becameDirty = false;
+                var dirtyDeadline = Environment.TickCount64 + 3000;
+                while (Environment.TickCount64 < dirtyDeadline)
+                {
+                    try
+                    {
+                        var liveTab = ctx.FindByAutomationId(ctx.MainWindow, "Editor.Tab.notes.md", 200);
+                        if (liveTab != null && ctx.FindByName(liveTab, "notes.md*", 150) != null)
+                        {
+                            becameDirty = true;
+                            break;
+                        }
+                    }
+                    catch (Exception ex) when (ex is ElementNotAvailableException or COMException)
+                    {
+                        // RebuildTabs() may swap the tab control mid-query
+                    }
+                    ctx.Sleep(100);
+                }
+                ctx.EnsureTrue(becameDirty,
+                    "Expected dirty indicator 'notes.md*' after typing at offset 0");
+
+                ctx.SendKey(VK_S, ctrl: true);
+                string expectedNormalized = (prefix + originalContent).Replace("\r\n", "\n");
+                string savedDisk = "";
+                bool savedClean = false;
+                var deadline = Environment.TickCount64 + 3500;
+                while (Environment.TickCount64 < deadline)
+                {
+                    savedDisk = File.ReadAllText(notesPath);
+                    bool tabClean = false;
+                    try
+                    {
+                        var liveTab = ctx.FindByAutomationId(ctx.MainWindow, "Editor.Tab.notes.md", 150);
+                        tabClean = liveTab != null && ctx.FindByName(liveTab, "notes.md*", 100) == null;
+                    }
+                    catch (Exception ex) when (ex is ElementNotAvailableException or COMException)
+                    {
+                        // RebuildTabs() may swap the tab control mid-query
+                    }
+                    if (tabClean && string.Equals(savedDisk.Replace("\r\n", "\n"), expectedNormalized, StringComparison.Ordinal))
+                    {
+                        savedClean = true;
+                        break;
+                    }
+                    ctx.Sleep(150);
+                }
+
+                ctx.EnsureTrue(savedClean,
+                    $"Expected saved notes.md to preserve full multi-line content with offset-0 prefix. Actual:\n{savedDisk}");
+
+                // Close notes.md and ensure Program.cs remains active for downstream suites
+                CloseTabAndHandleSavePrompt(ctx, "notes.md");
+                var progTab = RequireByAutomationId(ctx, "Editor.Tab.Program.cs", 3000);
+                ctx.ClickElement(progTab);
+                ctx.Sleep(200);
                 ctx.AssertResponsive();
                 return null;
             });

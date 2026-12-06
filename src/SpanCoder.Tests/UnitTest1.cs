@@ -16,47 +16,56 @@ public class UnitTest1
     public void TestCaretMovement()
     {
         var canvas = new TextEditorCanvas();
-        var doc = new Document(1, "Line1\nLine2\nLine3".AsMemory());
-        canvas.Document = doc;
+        using var doc = new Document(1, "Line1\nLine2\nLine3".AsMemory());
+        try
+        {
+            canvas.Document = doc;
 
-        // Verify start position
-        Assert.Equal(0, canvas.CaretLine);
-        Assert.Equal(0, canvas.CaretCol);
+            // Verify start position
+            Assert.Equal(0, canvas.CaretLine);
+            Assert.Equal(0, canvas.CaretCol);
 
-        // Move to offset 3 (inside Line1)
-        canvas.MoveCaretToOffset(3);
-        Assert.Equal(0, canvas.CaretLine);
-        Assert.Equal(3, canvas.CaretCol);
+            // Move to offset 3 (inside Line1)
+            canvas.MoveCaretToOffset(3);
+            Assert.Equal(0, canvas.CaretLine);
+            Assert.Equal(3, canvas.CaretCol);
 
-        // Move to offset 8 (inside Line2, since Line1 starts at 0, Line2 starts at 6)
-        canvas.MoveCaretToOffset(8);
-        Assert.Equal(1, canvas.CaretLine);
-        Assert.Equal(2, canvas.CaretCol);
+            // Move to offset 8 (inside Line2, since Line1 starts at 0, Line2 starts at 6)
+            canvas.MoveCaretToOffset(8);
+            Assert.Equal(1, canvas.CaretLine);
+            Assert.Equal(2, canvas.CaretCol);
 
-        // Test AdjustCaret - insert 2 chars at offset 3 (before caret at 8)
-        doc.Insert(3, "AB");
-        canvas.AdjustCaret(3, 2, 0);
+            // Test AdjustCaret - insert 2 chars at offset 3 (before caret at 8)
+            doc.Insert(3, "AB");
+            canvas.AdjustCaret(3, 2, 0);
 
-        Assert.Equal(1, canvas.CaretLine);
-        Assert.Equal(2, canvas.CaretCol); // absolute offset = 10, line start = 8. So 10 - 8 = 2.
+            Assert.Equal(1, canvas.CaretLine);
+            Assert.Equal(2, canvas.CaretCol); // absolute offset = 10, line start = 8. So 10 - 8 = 2.
 
-        // Test AdjustCaret - delete 1 char at offset 9 (inside Line2, before caret at 10)
-        doc.Delete(9, 1);
-        canvas.AdjustCaret(9, 0, 1);
-        Assert.Equal(1, canvas.CaretLine);
-        Assert.Equal(1, canvas.CaretCol);
+            // Test AdjustCaret - delete 1 char at offset 9 (inside Line2, before caret at 10)
+            doc.Delete(9, 1);
+            canvas.AdjustCaret(9, 0, 1);
+            Assert.Equal(1, canvas.CaretLine);
+            Assert.Equal(1, canvas.CaretCol);
 
-        // Test AdjustCaret - delete 1 char at offset 9 (which is exactly at the caret)
-        doc.Delete(9, 1);
-        canvas.AdjustCaret(9, 0, 1);
-        Assert.Equal(1, canvas.CaretLine);
-        Assert.Equal(1, canvas.CaretCol);
+            // Test AdjustCaret - delete 1 char at offset 9 (which is exactly at the caret)
+            doc.Delete(9, 1);
+            canvas.AdjustCaret(9, 0, 1);
+            Assert.Equal(1, canvas.CaretLine);
+            Assert.Equal(1, canvas.CaretCol);
 
-        // Test AdjustCaret - insert newline at offset 9
-        doc.Insert(9, "\n");
-        canvas.AdjustCaret(9, 1, 0);
-        Assert.Equal(2, canvas.CaretLine);
-        Assert.Equal(0, canvas.CaretCol);
+            // Test AdjustCaret - insert newline at offset 9
+            doc.Insert(9, "\n");
+            canvas.AdjustCaret(9, 1, 0);
+            Assert.Equal(2, canvas.CaretLine);
+            Assert.Equal(0, canvas.CaretCol);
+        }
+        finally
+        {
+            canvas.Document = null;
+            canvas.DisposeResources();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        }
     }
 
     [Fact]
@@ -699,40 +708,49 @@ EndGlobal
     public void TestTextSelection()
     {
         var canvas = new TextEditorCanvas();
-        var doc = new Document(1, "Hello World\nLine Number Two\nEnd of file".AsMemory());
-        canvas.Document = doc;
+        using var doc = new Document(1, "Hello World\nLine Number Two\nEnd of file".AsMemory());
+        try
+        {
+            canvas.Document = doc;
 
-        // Verify initially no selection
-        Assert.False(canvas.HasSelection(out _, out _));
+            // Verify initially no selection
+            Assert.False(canvas.HasSelection(out _, out _));
 
-        // Test GetSelectedText fallbacks to current line (line 0)
-        string fallbackText = canvas.GetSelectedText(out int start, out int len);
-        Assert.Equal("Hello World\n", fallbackText);
-        Assert.Equal(0, start);
-        Assert.Equal(12, len);
+            // Test GetSelectedText fallbacks to current line (line 0)
+            string fallbackText = canvas.GetSelectedText(out int start, out int len);
+            Assert.Equal("Hello World\n", fallbackText);
+            Assert.Equal(0, start);
+            Assert.Equal(12, len);
 
-        // Test mouse/drag selection setting
-        var startField = typeof(TextEditorCanvas).GetField("_selectionStartOffset", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        var endField = typeof(TextEditorCanvas).GetField("_selectionEndOffset", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-        Assert.NotNull(startField);
-        Assert.NotNull(endField);
+            // Test mouse/drag selection setting
+            var startField = typeof(TextEditorCanvas).GetField("_selectionStartOffset", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var endField = typeof(TextEditorCanvas).GetField("_selectionEndOffset", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(startField);
+            Assert.NotNull(endField);
 
-        // Select "World" (from offset 6 to 11)
-        startField.SetValue(canvas, 6);
-        endField.SetValue(canvas, 11);
+            // Select "World" (from offset 6 to 11)
+            startField.SetValue(canvas, 6);
+            endField.SetValue(canvas, 11);
 
-        Assert.True(canvas.HasSelection(out int selStart, out int selLen));
-        Assert.Equal(6, selStart);
-        Assert.Equal(5, selLen);
+            Assert.True(canvas.HasSelection(out int selStart, out int selLen));
+            Assert.Equal(6, selStart);
+            Assert.Equal(5, selLen);
 
-        string selText = canvas.GetSelectedText(out int finalStart, out int finalLen);
-        Assert.Equal("World", selText);
-        Assert.Equal(6, finalStart);
-        Assert.Equal(5, finalLen);
+            string selText = canvas.GetSelectedText(out int finalStart, out int finalLen);
+            Assert.Equal("World", selText);
+            Assert.Equal(6, finalStart);
+            Assert.Equal(5, finalLen);
 
-        // AdjustCaret should clear selection
-        canvas.AdjustCaret(0, 0, 0);
-        Assert.False(canvas.HasSelection(out _, out _));
+            // AdjustCaret should clear selection
+            canvas.AdjustCaret(0, 0, 0);
+            Assert.False(canvas.HasSelection(out _, out _));
+        }
+        finally
+        {
+            canvas.Document = null;
+            canvas.DisposeResources();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        }
     }
 
     [Fact]
@@ -754,37 +772,46 @@ EndGlobal
     public void TestCommentToggling()
     {
         var canvas = new TextEditorCanvas();
-        var doc = new Document(1, "public class Foo\n{\n    int x = 123;\n}".AsMemory(), "test.cs");
-        canvas.Document = doc;
-        
-        var connection = new MockEngineConnection { Document = doc };
+        using var doc = new Document(1, "public class Foo\n{\n    int x = 123;\n}".AsMemory(), "test.cs");
+        try
+        {
+            canvas.Document = doc;
+            
+            var connection = new MockEngineConnection { Document = doc };
 
-        // 1. Test Toggle Line Comment (C# - line 2: "    int x = 123;")
-        canvas.MoveCaret(2, 4); // caret on line 2
-        CommentHelper.ToggleLineComment(canvas, connection, "test.cs");
-        
-        Assert.Single(connection.SentMessages);
-        var msg = connection.SentMessages[0];
-        Assert.True(BinaryMessageSerializer.TryParseHeader(msg, out var header));
-        Assert.Equal(MessageTypes.InsertText, header.Type);
-        Assert.Equal(doc.GetLineStart(2) + 4, header.Offset);
-        
-        var text = BinaryMessageSerializer.ParseInsertText(msg, out _, out _).ToString();
-        Assert.Equal("//", text);
-        
-        doc.Insert((int)doc.GetLineStart(2) + 4, "//");
-        connection.SentMessages.Clear();
+            // 1. Test Toggle Line Comment (C# - line 2: "    int x = 123;")
+            canvas.MoveCaret(2, 4); // caret on line 2
+            CommentHelper.ToggleLineComment(canvas, connection, "test.cs");
+            
+            Assert.Single(connection.SentMessages);
+            var msg = connection.SentMessages[0];
+            Assert.True(BinaryMessageSerializer.TryParseHeader(msg, out var header));
+            Assert.Equal(MessageTypes.InsertText, header.Type);
+            Assert.Equal(doc.GetLineStart(2) + 4, header.Offset);
+            
+            var text = BinaryMessageSerializer.ParseInsertText(msg, out _, out _).ToString();
+            Assert.Equal("//", text);
+            
+            doc.Insert((int)doc.GetLineStart(2) + 4, "//");
+            connection.SentMessages.Clear();
 
-        // 2. Test Toggle Line Comment (Uncomment)
-        CommentHelper.ToggleLineComment(canvas, connection, "test.cs");
-        Assert.Single(connection.SentMessages);
-        msg = connection.SentMessages[0];
-        Assert.True(BinaryMessageSerializer.TryParseHeader(msg, out header));
-        Assert.Equal(MessageTypes.DeleteText, header.Type);
-        Assert.Equal(doc.GetLineStart(2) + 4, header.Offset);
-        
-        int deleteLen = BinaryMessageSerializer.ParseDeleteText(msg, out _, out _);
-        Assert.Equal(2, deleteLen);
+            // 2. Test Toggle Line Comment (Uncomment)
+            CommentHelper.ToggleLineComment(canvas, connection, "test.cs");
+            Assert.Single(connection.SentMessages);
+            msg = connection.SentMessages[0];
+            Assert.True(BinaryMessageSerializer.TryParseHeader(msg, out header));
+            Assert.Equal(MessageTypes.DeleteText, header.Type);
+            Assert.Equal(doc.GetLineStart(2) + 4, header.Offset);
+            
+            int deleteLen = BinaryMessageSerializer.ParseDeleteText(msg, out _, out _);
+            Assert.Equal(2, deleteLen);
+        }
+        finally
+        {
+            canvas.Document = null;
+            canvas.DisposeResources();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        }
     }
 
     private class MockEngineConnection : IEngineConnection
@@ -1092,30 +1119,39 @@ EndGlobal";
     public void TestCanvasBreakpointsAndHighlighting()
     {
         var canvas = new TextEditorCanvas();
-        var doc = new Document(1, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5".AsMemory());
-        canvas.Document = doc;
+        using var doc = new Document(1, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5".AsMemory());
+        try
+        {
+            canvas.Document = doc;
 
-        // Verify initial state
-        Assert.Empty(canvas.GetBreakpoints());
-        Assert.Null(canvas.DebugActiveLine);
+            // Verify initial state
+            Assert.Empty(canvas.GetBreakpoints());
+            Assert.Null(canvas.DebugActiveLine);
 
-        // Toggle breakpoints
-        canvas.ToggleBreakpoint(2);
-        canvas.ToggleBreakpoint(4);
-        var bps = canvas.GetBreakpoints();
-        Assert.Equal(2, bps.Count);
-        Assert.Contains(2, bps);
-        Assert.Contains(4, bps);
+            // Toggle breakpoints
+            canvas.ToggleBreakpoint(2);
+            canvas.ToggleBreakpoint(4);
+            var bps = canvas.GetBreakpoints();
+            Assert.Equal(2, bps.Count);
+            Assert.Contains(2, bps);
+            Assert.Contains(4, bps);
 
-        // Untoggle breakpoint
-        canvas.ToggleBreakpoint(2);
-        bps = canvas.GetBreakpoints();
-        Assert.Single(bps);
-        Assert.Contains(4, bps);
+            // Untoggle breakpoint
+            canvas.ToggleBreakpoint(2);
+            bps = canvas.GetBreakpoints();
+            Assert.Single(bps);
+            Assert.Contains(4, bps);
 
-        // Check active debug line highlight
-        canvas.DebugActiveLine = 3;
-        Assert.Equal(3, canvas.DebugActiveLine);
+            // Check active debug line highlight
+            canvas.DebugActiveLine = 3;
+            Assert.Equal(3, canvas.DebugActiveLine);
+        }
+        finally
+        {
+            canvas.Document = null;
+            canvas.DisposeResources();
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        }
     }
 
     [Fact]
@@ -1148,24 +1184,30 @@ EndGlobal";
     public void TestAnsiEscapeParser()
     {
         var control = new TerminalControl();
-        
-        // Output text with ANSI escape codes
-        control.ProcessOutputText("Hello \x1B[31mRed\x1B[0m Text\nLine2");
-        
-        var lines = control.Lines;
-        Assert.Equal(2, lines.Count);
-        
-        // Line 1: Runs
-        var runs = lines[0].Runs;
-        Assert.Equal(3, runs.Count);
-        Assert.Equal("Hello ", runs[0].Text);
-        Assert.Equal("Red", runs[1].Text);
-        Assert.Equal(" Text", runs[2].Text);
-        
-        // Line 2: Runs
-        var runs2 = lines[1].Runs;
-        Assert.Single(runs2);
-        Assert.Equal("Line2", runs2[0].Text);
+        try
+        {
+            // Output text with ANSI escape codes
+            control.ProcessOutputText("Hello \x1B[31mRed\x1B[0m Text\nLine2");
+            
+            var lines = control.Lines;
+            Assert.Equal(2, lines.Count);
+            
+            // Line 1: Runs
+            var runs = lines[0].Runs;
+            Assert.Equal(3, runs.Count);
+            Assert.Equal("Hello ", runs[0].Text);
+            Assert.Equal("Red", runs[1].Text);
+            Assert.Equal(" Text", runs[2].Text);
+            
+            // Line 2: Runs
+            var runs2 = lines[1].Runs;
+            Assert.Single(runs2);
+            Assert.Equal("Line2", runs2[0].Text);
+        }
+        finally
+        {
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        }
     }
 
     [Fact]

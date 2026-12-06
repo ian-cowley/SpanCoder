@@ -23,6 +23,44 @@ namespace SpanCoder.App
 
         private sealed record PendingTokenEntry(byte[] TokenHash, string ExtensionId, DateTimeOffset ExpiresUtc);
 
+        private sealed class PendingFormatRequest
+        {
+            public long RequestId { get; }
+            public TaskCompletionSource<string?> Tcs { get; }
+
+            public PendingFormatRequest(long requestId, TaskCompletionSource<string?> tcs)
+            {
+                RequestId = requestId;
+                Tcs = tcs;
+            }
+        }
+
+        private sealed class FormatQueueEntry
+        {
+            public SemaphoreSlim Gate { get; } = new(1, 1);
+            private int _refs = 1;
+
+            public bool TryAddRef()
+            {
+                while (true)
+                {
+                    int current = Volatile.Read(ref _refs);
+                    if (current <= 0)
+                        return false;
+                    if (Interlocked.CompareExchange(ref _refs, current + 1, current) == current)
+                        return true;
+                }
+            }
+
+            public void ReleaseRef()
+            {
+                if (Interlocked.Decrement(ref _refs) == 0)
+                {
+                    Gate.Dispose();
+                }
+            }
+        }
+
         private TcpListener? _listener;
         private readonly ConcurrentDictionary<string, (TcpClient Client, NetworkStream Stream, object WriteLock)> _activeExtensions = new();
         private readonly ConcurrentDictionary<string, PendingTokenEntry> _pendingTokens = new();
@@ -30,7 +68,10 @@ namespace SpanCoder.App
         private readonly SemaphoreSlim _connectionGate = new(MaxConcurrentExtensionConnections, MaxConcurrentExtensionConnections);
         private readonly CancellationTokenSource _cts = new();
         private readonly string _pluginsDirectory;
-        private readonly ConcurrentDictionary<(string ExtensionId, int DocumentId), TaskCompletionSource<string>> _pendingFormatRequests = new();
+        private readonly ConcurrentDictionary<(string ExtensionId, int DocumentId), PendingFormatRequest> _pendingFormatRequests = new();
+        private readonly ConcurrentDictionary<(string ExtensionId, int DocumentId), FormatQueueEntry> _formatQueues = new();
+        private long _nextFormatRequestId;
+        private int _disposed;
 
         public void AddPendingToken(string token, string extensionId)
         {
@@ -100,10 +141,43 @@ namespace SpanCoder.App
             SpanCoderDiagnostics.LogInformation($"[ExtensionManager] Listening on port {Port}");
 
             // 2. Start Accept Loop
-            Task.Run(() => AcceptLoop(Port));
+            CancellationToken hostToken = _cts.Token;
+            Task.Run(() => AcceptLoop(Port, hostToken));
 
             // 3. Scan and Launch plugins
             ScanAndLaunchPlugins(Port);
+        }
+
+        public static (string FileName, string? AssemblyArg) ResolveLaunchTarget(string entryPointPath)
+        {
+            if (entryPointPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            {
+                string? dir = Path.GetDirectoryName(entryPointPath);
+                string baseName = Path.GetFileNameWithoutExtension(entryPointPath);
+                string nativeName = OperatingSystem.IsWindows() ? baseName + ".exe" : baseName;
+                string nativeCandidate = string.IsNullOrEmpty(dir) ? nativeName : Path.Combine(dir, nativeName);
+                if (File.Exists(nativeCandidate))
+                {
+                    return (nativeCandidate, null);
+                }
+                return ("dotnet", entryPointPath);
+            }
+
+            return (entryPointPath, null);
+        }
+
+        private static bool CanLaunchEntryPoint(string fullPath)
+        {
+            if (File.Exists(fullPath))
+            {
+                return true;
+            }
+            if (fullPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            {
+                var (nativeExe, assemblyArg) = ResolveLaunchTarget(fullPath);
+                return assemblyArg == null && File.Exists(nativeExe);
+            }
+            return false;
         }
 
         private void ScanAndLaunchPlugins(int port)
@@ -128,7 +202,7 @@ namespace SpanCoder.App
                         {
                             string entryPoint = entryPointEl.GetString() ?? "";
                             string fullPath = Path.Combine(dir, entryPoint);
-                            if (File.Exists(fullPath))
+                            if (CanLaunchEntryPoint(fullPath))
                             {
                                 LaunchPlugin(extensionId, fullPath, port);
                             }
@@ -147,19 +221,18 @@ namespace SpanCoder.App
             string token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
             AddPendingToken(token, extensionId);
 
-            bool isDotnetDll = path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
-            string executable = isDotnetDll ? "dotnet" : path;
+            var (executable, assemblyArg) = ResolveLaunchTarget(path);
 
-            SpanCoderDiagnostics.LogInformation($"[ExtensionManager] Launching plugin process '{extensionId}' on port {port}.");
+            SpanCoderDiagnostics.LogInformation($"[ExtensionManager] Launching plugin process '{extensionId}' on port {port} using '{Path.GetFileName(executable)}'.");
             var psi = new ProcessStartInfo
             {
                 FileName = executable,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            if (isDotnetDll)
+            if (!string.IsNullOrEmpty(assemblyArg))
             {
-                psi.ArgumentList.Add(path);
+                psi.ArgumentList.Add(assemblyArg);
             }
             psi.ArgumentList.Add("--port");
             psi.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -199,7 +272,7 @@ namespace SpanCoder.App
                     {
                         string entryPoint = entryPointEl.GetString() ?? "";
                         string fullPath = Path.Combine(pluginDir, entryPoint);
-                        if (File.Exists(fullPath))
+                        if (CanLaunchEntryPoint(fullPath))
                         {
                             LaunchPlugin(extensionId, fullPath, Port);
                         }
@@ -248,32 +321,36 @@ namespace SpanCoder.App
             }
         }
 
-        private async Task AcceptLoop(int port)
+        private async Task AcceptLoop(int port, CancellationToken hostToken)
         {
             try
             {
-                while (!_cts.Token.IsCancellationRequested && _listener != null)
+                while (!hostToken.IsCancellationRequested && _listener != null)
                 {
-                    var client = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    var client = await _listener.AcceptTcpClientAsync(hostToken);
                     if (!_connectionGate.Wait(0))
                     {
                         SpanCoderDiagnostics.LogWarning("[ExtensionManager] Connection limit reached; rejecting excess extension connection.");
                         client.Close();
                         continue;
                     }
-                    _ = Task.Run(() => HandleClientAsync(client));
+                    _ = Task.Run(() => HandleClientAsync(client, hostToken));
                 }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                SpanCoderDiagnostics.LogDebug("[ExtensionManager] Accept loop stopped.");
             }
             catch (Exception ex)
             {
-                if (!_cts.Token.IsCancellationRequested)
+                if (!hostToken.IsCancellationRequested)
                 {
                     SpanCoderDiagnostics.LogError($"[ExtensionManager] Accept error: {ex.Message}", ex);
                 }
             }
         }
 
-        private async Task HandleClientAsync(TcpClient client)
+        private async Task HandleClientAsync(TcpClient client, CancellationToken hostToken)
         {
             var stream = client.GetStream();
             string? registeredExtensionId = null;
@@ -282,7 +359,7 @@ namespace SpanCoder.App
             {
                 // Enforce a 2-second timeout for initial authentication/registration handshake
                 using var ctsTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, ctsTimeout.Token);
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(hostToken, ctsTimeout.Token);
 
                 byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
                 
@@ -328,9 +405,9 @@ namespace SpanCoder.App
                 ExtensionRegistered?.Invoke(manifest.Id, manifest);
 
                 // 2. Enter standard message loop (no handshake timeout, only host shutdown cancellation)
-                while (!_cts.Token.IsCancellationRequested && client.Connected)
+                while (!hostToken.IsCancellationRequested && client.Connected)
                 {
-                    readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, _cts.Token);
+                    readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, hostToken);
                     if (readBytes <= 0) break;
 
                     if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out header))
@@ -347,7 +424,7 @@ namespace SpanCoder.App
                     Array.Copy(headerBuffer, 0, payload, 0, headerBuffer.Length);
                     if (header.Length > headerBuffer.Length)
                     {
-                        await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length, _cts.Token);
+                        await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length, hostToken);
                     }
 
                     if (header.Type == MessageTypes.UpdateExtensionPanel)
@@ -364,9 +441,9 @@ namespace SpanCoder.App
                     {
                         string formattedContent = BinaryMessageSerializer.ParseFormatDocumentResponse(payload, out int docId);
                         var key = (registeredExtensionId ?? "", docId);
-                        if (_pendingFormatRequests.TryRemove(key, out var tcs))
+                        if (_pendingFormatRequests.TryRemove(key, out var pending))
                         {
-                            tcs.TrySetResult(formattedContent);
+                            pending.Tcs.TrySetResult(formattedContent);
                         }
                     }
                     else if (header.Type == MessageTypes.RegisterExtension)
@@ -381,7 +458,7 @@ namespace SpanCoder.App
             }
             catch (Exception ex)
             {
-                if (_cts.Token.IsCancellationRequested)
+                if (hostToken.IsCancellationRequested)
                 {
                     SpanCoderDiagnostics.LogInformation("[ExtensionManager] Extension connection closed during shutdown.");
                 }
@@ -395,6 +472,14 @@ namespace SpanCoder.App
                 if (registeredExtensionId != null)
                 {
                     _activeExtensions.TryRemove(registeredExtensionId, out _);
+                    foreach (var kvp in _pendingFormatRequests)
+                    {
+                        if (string.Equals(kvp.Key.ExtensionId, registeredExtensionId, StringComparison.Ordinal) &&
+                            _pendingFormatRequests.TryRemove(kvp.Key, out var pending))
+                        {
+                            pending.Tcs.TrySetCanceled();
+                        }
+                    }
                     ExtensionUnregistered?.Invoke(registeredExtensionId);
                 }
                 client.Close();
@@ -472,19 +557,74 @@ namespace SpanCoder.App
             }
         }
 
+        private FormatQueueEntry? TryAcquireFormatQueue((string ExtensionId, int DocumentId) key)
+        {
+            while (Volatile.Read(ref _disposed) == 0)
+            {
+                var candidate = _formatQueues.GetOrAdd(key, _ => new FormatQueueEntry());
+                if (candidate.TryAddRef())
+                {
+                    if (Volatile.Read(ref _disposed) == 0)
+                        return candidate;
+                    candidate.ReleaseRef();
+                    return null;
+                }
+
+                _formatQueues.TryRemove(new KeyValuePair<(string, int), FormatQueueEntry>(key, candidate));
+            }
+
+            return null;
+        }
+
         public async Task<string?> FormatDocumentAsync(string extensionId, int documentId, string filePath, string content)
         {
-            if (!_activeExtensions.TryGetValue(extensionId, out var ext))
+            if (Volatile.Read(ref _disposed) != 0 || !_activeExtensions.ContainsKey(extensionId))
             {
                 return null;
             }
 
-            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             var key = (extensionId, documentId);
-            _pendingFormatRequests[key] = tcs;
+            FormatQueueEntry? queue = TryAcquireFormatQueue(key);
+            if (queue == null)
+            {
+                return null;
+            }
 
+            bool gateAcquired = false;
+            PendingFormatRequest? entry = null;
             try
             {
+                CancellationToken hostToken;
+                try
+                {
+                    hostToken = _cts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+
+                await queue.Gate.WaitAsync(hostToken);
+                gateAcquired = true;
+
+                if (Volatile.Read(ref _disposed) != 0 || !_activeExtensions.TryGetValue(extensionId, out var ext))
+                {
+                    return null;
+                }
+
+                long requestId = Interlocked.Increment(ref _nextFormatRequestId);
+                var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                entry = new PendingFormatRequest(requestId, tcs);
+
+                _pendingFormatRequests.AddOrUpdate(
+                    key,
+                    entry,
+                    (_, existing) =>
+                    {
+                        existing.Tcs.TrySetCanceled();
+                        return entry;
+                    });
+
                 int sizeNeeded = BinaryMessageSerializer.HeaderSize + 4 + filePath.Length * sizeof(char) + 4 + content.Length * sizeof(char);
                 byte[] temp = new byte[sizeNeeded];
                 int len = BinaryMessageSerializer.WriteFormatDocumentRequest(temp, documentId, filePath, content);
@@ -497,25 +637,41 @@ namespace SpanCoder.App
                     ext.Stream.Flush();
                 }
 
-                var delayTask = Task.Delay(TimeSpan.FromSeconds(3));
-                var completedTask = await Task.WhenAny(tcs.Task, delayTask);
-
-                if (completedTask == tcs.Task)
+                return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(3), hostToken);
+            }
+            catch (TimeoutException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Formatting request timed out for extension '{extensionId}' and document {documentId}.");
+                if (entry != null)
                 {
-                    return await tcs.Task;
+                    _pendingFormatRequests.TryRemove(new KeyValuePair<(string, int), PendingFormatRequest>(key, entry));
                 }
-                else
+                return null;
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                if (entry != null)
                 {
-                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Formatting request timed out for extension '{extensionId}' and document {documentId}.");
-                    _pendingFormatRequests.TryRemove(key, out _);
-                    return null;
+                    _pendingFormatRequests.TryRemove(new KeyValuePair<(string, int), PendingFormatRequest>(key, entry));
                 }
+                return null;
             }
             catch (Exception ex)
             {
                 SpanCoderDiagnostics.LogError($"[ExtensionManager] Error during formatting request: {ex.Message}", ex);
-                _pendingFormatRequests.TryRemove(key, out _);
+                if (entry != null)
+                {
+                    _pendingFormatRequests.TryRemove(new KeyValuePair<(string, int), PendingFormatRequest>(key, entry));
+                }
                 return null;
+            }
+            finally
+            {
+                if (gateAcquired)
+                {
+                    queue.Gate.Release();
+                }
+                queue.ReleaseRef();
             }
         }
 
@@ -685,9 +841,30 @@ namespace SpanCoder.App
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             SettingsManager.SettingChanged -= OnSettingChanged;
             _cts.Cancel();
             _listener?.Stop();
+
+            foreach (var kvp in _pendingFormatRequests)
+            {
+                if (_pendingFormatRequests.TryRemove(kvp.Key, out var pending))
+                {
+                    pending.Tcs.TrySetCanceled();
+                }
+            }
+
+            foreach (var kvp in _formatQueues)
+            {
+                if (_formatQueues.TryRemove(kvp.Key, out var queue))
+                {
+                    queue.ReleaseRef();
+                }
+            }
 
             foreach (var kvp in _extensionProcesses)
             {
@@ -720,6 +897,7 @@ namespace SpanCoder.App
                 }
             }
             _activeExtensions.Clear();
+            _cts.Dispose();
             _connectionGate.Dispose();
         }
     }

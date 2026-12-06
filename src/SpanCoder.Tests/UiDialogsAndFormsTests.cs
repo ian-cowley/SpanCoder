@@ -56,6 +56,25 @@ namespace SpanCoder.Tests
             return shell;
         }
 
+        private static void CloseShellCleanly(ShellWindow? shell)
+        {
+            if (shell == null) return;
+            try
+            {
+                foreach (var doc in shell.GetDeduplicatedDirtyDocuments())
+                {
+                    doc.IsDirty = false;
+                }
+                shell.DisposeUiResources();
+                shell.Close();
+                Dispatcher.UIThread.RunJobs();
+            }
+            catch
+            {
+                // Best-effort cleanup in test teardown
+            }
+        }
+
         private static void ClickButton(Button button)
         {
             button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -586,7 +605,7 @@ namespace SpanCoder.Tests
             finally
             {
                 dialog?.Close();
-                shell?.Close();
+                CloseShellCleanly(shell);
                 Dispatcher.UIThread.RunJobs();
                 DeleteDirectorySafe(tempDir);
             }
@@ -693,7 +712,7 @@ namespace SpanCoder.Tests
             finally
             {
                 dialog?.Close();
-                shell?.Close();
+                CloseShellCleanly(shell);
                 Dispatcher.UIThread.RunJobs();
                 DeleteDirectorySafe(tempDir);
             }
@@ -747,7 +766,7 @@ namespace SpanCoder.Tests
                         using var fs = new FileStream(csPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                         using var sr = new StreamReader(fs);
                         updatedCs = sr.ReadToEnd();
-                        if (updatedCs.Contains("NewToken", StringComparison.Ordinal))
+                        if (updatedCs.Contains("Gamma NewToken", StringComparison.Ordinal))
                         {
                             break;
                         }
@@ -772,7 +791,7 @@ namespace SpanCoder.Tests
             finally
             {
                 dialog?.Close();
-                shell?.Close();
+                CloseShellCleanly(shell);
                 Dispatcher.UIThread.RunJobs();
                 DeleteDirectorySafe(tempDir);
             }
@@ -1528,9 +1547,9 @@ namespace SpanCoder.Tests
                 dlgBadJson?.Close();
                 dlgWs2?.Close();
                 dlgWs1?.Close();
-                shellWs?.Close();
+                CloseShellCleanly(shellWs);
                 dlgNoWs?.Close();
-                shellNoWs?.Close();
+                CloseShellCleanly(shellNoWs);
                 Dispatcher.UIThread.RunJobs();
                 DeleteDirectorySafe(tempDir);
             }
@@ -1606,9 +1625,17 @@ namespace SpanCoder.Tests
 
                 int countBeforeRescan = volumeCombo.ItemsSource!.Cast<string>().Count();
                 ClickButton(rescanBtn!);
-                Dispatcher.UIThread.RunJobs();
-                Thread.Sleep(50);
-                Dispatcher.UIThread.RunJobs();
+                var rescanSw = Stopwatch.StartNew();
+                while (rescanSw.ElapsedMilliseconds < 2000)
+                {
+                    Dispatcher.UIThread.RunJobs();
+                    string firstItem = volumeCombo.ItemsSource?.Cast<string>().FirstOrDefault() ?? "";
+                    if (!firstItem.Contains("Scanning drives", StringComparison.Ordinal))
+                    {
+                        break;
+                    }
+                    Thread.Sleep(15);
+                }
                 int countAfterRescan = volumeCombo.ItemsSource!.Cast<string>().Count();
                 Assert.Equal(countBeforeRescan, countAfterRescan);
 

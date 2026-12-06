@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using SpanCoder.Contracts;
 
@@ -14,6 +15,7 @@ namespace SpanCoder.Engine
     public sealed class AiToolsRegistry
     {
         private const int MaxOutputChars = 256 * 1024;
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
         private static readonly string[] SensitiveEnvTokens =
         {
             "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSPHRASE"
@@ -140,20 +142,21 @@ namespace SpanCoder.Engine
             return new List<LlmTool>(CachedTools);
         }
 
-        public static Task<string> ExecuteToolAsync(string name, string argumentsJson, string? workspaceRoot)
+        public static Task<string> ExecuteToolAsync(string name, string argumentsJson, string? workspaceRoot, CancellationToken cancellationToken = default)
         {
             var instance = new AiToolsRegistry(workspaceRoot);
-            return instance.ExecuteToolInstanceAsync(name, argumentsJson);
+            return instance.ExecuteToolInstanceAsync(name, argumentsJson, cancellationToken);
         }
 
-        public static Task<string> ExecuteToolAsync(string name, string argumentsJson)
+        public static Task<string> ExecuteToolAsync(string name, string argumentsJson, CancellationToken cancellationToken = default)
         {
             var instance = new AiToolsRegistry(Directory.GetCurrentDirectory());
-            return instance.ExecuteToolInstanceAsync(name, argumentsJson);
+            return instance.ExecuteToolInstanceAsync(name, argumentsJson, cancellationToken);
         }
 
-        public async Task<string> ExecuteToolInstanceAsync(string name, string argumentsJson)
+        public async Task<string> ExecuteToolInstanceAsync(string name, string argumentsJson, CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 using var doc = JsonDocument.Parse(argumentsJson);
@@ -166,10 +169,14 @@ namespace SpanCoder.Engine
                     "edit_file_replace" => ExecuteEditFileReplace(root),
                     "list_workspace_files" => ExecuteListWorkspaceFiles(),
                     "search_grep" => ExecuteSearchGrep(root),
-                    "execute_terminal_command" => await ExecuteTerminalCommandAsync(root),
-                    "run_build_and_test" => await ExecuteBuildAndTestAsync(),
+                    "execute_terminal_command" => await ExecuteTerminalCommandAsync(root, cancellationToken).ConfigureAwait(false),
+                    "run_build_and_test" => await ExecuteBuildAndTestAsync(cancellationToken).ConfigureAwait(false),
                     _ => $"Error: Unknown tool name '{name}'"
                 };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -410,7 +417,7 @@ namespace SpanCoder.Engine
                 {
                     Directory.CreateDirectory(dir);
                 }
-                File.WriteAllText(fullPath, content, Encoding.UTF8);
+                File.WriteAllText(fullPath, content, Utf8NoBom);
                 return $"Successfully wrote content to '{fullPath}'";
             }
             catch (Exception ex)
@@ -451,7 +458,7 @@ namespace SpanCoder.Engine
                 }
 
                 string newContent = content.Substring(0, index) + replacement + content.Substring(index + target.Length);
-                File.WriteAllText(fullPath, newContent, Encoding.UTF8);
+                File.WriteAllText(fullPath, newContent, Utf8NoBom);
                 return $"Successfully edited '{fullPath}'";
             }
             catch (Exception ex)
@@ -643,8 +650,23 @@ namespace SpanCoder.Engine
             }
         }
 
-        private async Task<string> ExecuteTerminalCommandAsync(JsonElement args)
+        private static void TryKillProcessTree(Process process)
         {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+            {
+            }
+        }
+
+        private async Task<string> ExecuteTerminalCommandAsync(JsonElement args, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!args.TryGetProperty("command", out var cmdProp) || cmdProp.GetString() is not string command)
                 return "Error: Missing parameter 'command'";
 
@@ -691,24 +713,37 @@ namespace SpanCoder.Engine
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
 
-                var timeout = Task.Delay(TimeSpan.FromSeconds(60));
-                var runTask = process.WaitForExitAsync();
+                using var cancelReg = cancellationToken.Register(() => TryKillProcessTree(process));
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
 
-                if (await Task.WhenAny(runTask, timeout) == timeout)
+                try
                 {
-                    try { process.Kill(true); } catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException) { }
+                    await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    TryKillProcessTree(process);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+
                     lock (sbLock)
                     {
                         return sb.ToString() + "\n[Error: Command execution timed out after 60 seconds]";
                     }
                 }
 
-                await runTask;
                 process.WaitForExit();
                 lock (sbLock)
                 {
                     return sb.ToString();
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -716,8 +751,9 @@ namespace SpanCoder.Engine
             }
         }
 
-        private async Task<string> ExecuteBuildAndTestAsync()
+        private async Task<string> ExecuteBuildAndTestAsync(CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string slnxFile = Path.Combine(_workspaceRoot, "SpanCoder.slnx");
             if (!File.Exists(slnxFile))
             {
@@ -727,7 +763,7 @@ namespace SpanCoder.Engine
             var sb = new StringBuilder();
             sb.AppendLine("=== Triggering Build ===");
 
-            var buildOutput = await RunCliAsync("dotnet", new[] { "build", slnxFile });
+            var buildOutput = await RunCliAsync("dotnet", new[] { "build", slnxFile }, cancellationToken).ConfigureAwait(false);
             sb.AppendLine(buildOutput);
 
             if (buildOutput.Contains("Build FAILED") || buildOutput.Contains("error CS"))
@@ -738,14 +774,15 @@ namespace SpanCoder.Engine
 
             sb.AppendLine("=== Triggering Tests ===");
 
-            var testOutput = await RunCliAsync("dotnet", new[] { "test", slnxFile, "--no-build" });
+            var testOutput = await RunCliAsync("dotnet", new[] { "test", slnxFile, "--no-build" }, cancellationToken).ConfigureAwait(false);
             sb.AppendLine(testOutput);
 
             return sb.ToString();
         }
 
-        private async Task<string> RunCliAsync(string filename, string[] arguments)
+        private async Task<string> RunCliAsync(string filename, string[] arguments, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 using var process = new Process();
@@ -774,12 +811,26 @@ namespace SpanCoder.Engine
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
 
-                await process.WaitForExitAsync();
+                using var cancelReg = cancellationToken.Register(() => TryKillProcessTree(process));
+                try
+                {
+                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    TryKillProcessTree(process);
+                    throw;
+                }
+
                 process.WaitForExit();
                 lock (sbLock)
                 {
                     return sb.ToString();
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {

@@ -5,12 +5,10 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using Microsoft.Diagnostics.NETCore.Client;
 
 namespace SpanCoder.Engine
 {
-    [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode", Justification = "Authentic debug stack frame inspection")]
     public class MockDapServer
     {
         private static readonly object _writeLock = new object();
@@ -188,8 +186,7 @@ namespace SpanCoder.Engine
                         for (int fi = 0; fi < Math.Min(frames.Length, 8); fi++)
                         {
                             var f = frames[fi];
-                            var m = f.GetMethod();
-                            string mName = m != null ? $"{m.DeclaringType?.Name}.{m.Name}()" : "NativeMethod()";
+                            string mName = $"Frame{fi + 1}()";
                             string fPath = f.GetFileName() ?? _currentFilePath;
                             string escaped = fPath.Replace("\\", "/");
                             int fLine = f.GetFileLineNumber();

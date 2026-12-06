@@ -11,11 +11,13 @@ namespace SpanCoder.Engine
 {
     public class DapClient : IDisposable
     {
+        internal const int MaxDapMessageBytes = 16 * 1024 * 1024;
         private Process? _process;
         private readonly Action<string, int, int, string> _onStopped;
         private readonly Action<System.Collections.Generic.List<string>, System.Collections.Generic.List<string>> _onStateReport;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly object _writeLock = new object();
+        private volatile bool _disposed;
         private int _nextRequestId = 1;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pendingRequests = new();
 
@@ -81,7 +83,11 @@ namespace SpanCoder.Engine
                             sb.Append(",\"noDebug\":false");
                             if (root.TryGetProperty("gdbPath", out var gdbProp))
                             {
-                                sb.Append($",\"gdbpath\":\"{EscapeJsonString(gdbProp.GetString() ?? "")}\"");
+                                string candidateGdb = gdbProp.GetString() ?? "";
+                                if (EngineHost.IsSafeDebuggerPath(candidateGdb, Path.GetDirectoryName(debugConfigPath), out _))
+                                {
+                                    sb.Append($",\"gdbpath\":\"{EscapeJsonString(candidateGdb)}\"");
+                                }
                             }
                             if (root.TryGetProperty("target", out var targetProp))
                             {
@@ -191,7 +197,7 @@ namespace SpanCoder.Engine
 
         private void SendRaw(string json)
         {
-            if (_process == null || _process.HasExited) return;
+            if (_disposed || _process == null || _process.HasExited) return;
 
             byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
             string headers = $"Content-Length: {jsonBytes.Length}\r\n\r\n";
@@ -201,24 +207,40 @@ namespace SpanCoder.Engine
             {
                 lock (_writeLock)
                 {
+                    if (_disposed || _process == null || _process.HasExited) return;
                     var stdin = _process.StandardInput.BaseStream;
                     stdin.Write(headerBytes, 0, headerBytes.Length);
                     stdin.Write(jsonBytes, 0, jsonBytes.Length);
                     stdin.Flush();
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
             {
-                SpanCoderDiagnostics.LogError($"[DapClient] Error writing to server: {ex.Message}", ex);
+                if (!_disposed)
+                {
+                    SpanCoderDiagnostics.LogError($"[DapClient] Error writing to server: {ex.Message}", ex);
+                }
             }
         }
 
-        private void ReadLoop(Stream stream)
+        internal static bool TryParseContentLength(string header, out int contentLength)
+        {
+            contentLength = 0;
+            if (!header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string raw = header.Substring("Content-Length:".Length).Trim();
+            return int.TryParse(raw, out contentLength) &&
+                   contentLength > 0 &&
+                   contentLength <= MaxDapMessageBytes;
+        }
+
+        internal void ReadLoop(Stream stream)
         {
             byte[] headerLineBuffer = new byte[1024];
             try
             {
-                while (!_cts.Token.IsCancellationRequested)
+                while (!_disposed && !_cts.IsCancellationRequested)
                 {
                     int lineLen = ReadLineBytes(stream, headerLineBuffer);
                     if (lineLen <= 0) break;
@@ -226,7 +248,11 @@ namespace SpanCoder.Engine
                     string header = Encoding.ASCII.GetString(headerLineBuffer, 0, lineLen);
                     if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     {
-                        int contentLength = int.Parse(header.Substring("Content-Length:".Length).Trim());
+                        if (!TryParseContentLength(header, out int contentLength))
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[DapClient] Rejected invalid or oversized Content-Length header: '{header.Trim()}'");
+                            break;
+                        }
 
                         while (true)
                         {
@@ -249,7 +275,7 @@ namespace SpanCoder.Engine
             }
             catch (Exception ex)
             {
-                if (!_cts.Token.IsCancellationRequested)
+                if (!_disposed && !_cts.IsCancellationRequested)
                 {
                     SpanCoderDiagnostics.LogError($"[DapClient] Read loop error: {ex.Message}", ex);
                 }
@@ -344,18 +370,20 @@ namespace SpanCoder.Engine
                         var frame = framesEl[i];
                         string name = frame.GetProperty("name").GetString() ?? "";
                         int line = frame.GetProperty("line").GetInt32();
-                        
-                        string sourceName = "";
+
+                        string framePath = "";
                         if (frame.TryGetProperty("source", out var srcEl))
                         {
-                            sourceName = srcEl.GetProperty("name").GetString() ?? "";
+                            string srcPath = srcEl.TryGetProperty("path", out var pEl) ? (pEl.GetString() ?? "") : "";
+                            string srcName = srcEl.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                            framePath = !string.IsNullOrEmpty(srcPath) ? srcPath : srcName;
                             if (i == 0)
                             {
-                                activeFilePath = srcEl.TryGetProperty("path", out var pEl) ? (pEl.GetString() ?? "") : "";
+                                activeFilePath = srcPath;
                                 activeLine = line;
                             }
                         }
-                        framesList.Add($"{name} ({activeFilePath}:{line})");
+                        framesList.Add($"{name} ({framePath}:{line})");
                     }
                 }
 
@@ -408,7 +436,7 @@ namespace SpanCoder.Engine
         {
             try
             {
-                while (!_cts.Token.IsCancellationRequested)
+                while (!_disposed && !_cts.IsCancellationRequested)
                 {
                     string? line = reader.ReadLine();
                     if (line == null) break;
@@ -426,19 +454,37 @@ namespace SpanCoder.Engine
 
         public void Dispose()
         {
-            _cts.Cancel();
+            if (_disposed) return;
+            _disposed = true;
+
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+
+            foreach (var key in _pendingRequests.Keys)
+            {
+                if (_pendingRequests.TryRemove(key, out var tcs))
+                {
+                    tcs.TrySetCanceled();
+                }
+            }
+
             try
             {
                 if (_process != null && !_process.HasExited)
                 {
-                    _process.Kill();
+                    _process.Kill(entireProcessTree: true);
                 }
             }
-            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or PlatformNotSupportedException)
             {
                 SpanCoderDiagnostics.LogDebug($"[DapClient] Process kill during dispose: {ex.Message}");
             }
-            _process?.Dispose();
+            finally
+            {
+                _process?.Dispose();
+                _process = null;
+            }
+
+            try { _cts.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
 }

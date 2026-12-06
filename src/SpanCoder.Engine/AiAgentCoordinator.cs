@@ -32,21 +32,18 @@ namespace SpanCoder.Engine
         {
             lock (_lock)
             {
-                // Abort any active loop
-                if (_activeCts != null)
-                {
-                    _activeCts.Cancel();
-                    _activeCts.Dispose();
-                }
-                _activeCts = new CancellationTokenSource();
+                // Abort any active loop; its finally block disposes its own CTS
+                _activeCts?.Cancel();
+                var requestCts = new CancellationTokenSource();
+                _activeCts = requestCts;
 
                 foreach (var tcs in _pendingApprovals.Values)
                 {
-                    tcs.TrySetResult(false);
+                    tcs.TrySetCanceled();
                 }
                 _pendingApprovals.Clear();
 
-                Task.Run(() => RunAgentLoopAsync(requestJson, _activeCts.Token));
+                Task.Run(() => RunAgentLoopAsync(requestJson, requestCts));
             }
         }
 
@@ -57,14 +54,13 @@ namespace SpanCoder.Engine
                 if (_activeCts != null)
                 {
                     _activeCts.Cancel();
-                    _activeCts.Dispose();
                     _activeCts = null;
                 }
                 SpanCoderDiagnostics.LogInformation("[AiAgentCoordinator] Stop requested. Agent loop terminated.");
 
                 foreach (var tcs in _pendingApprovals.Values)
                 {
-                    tcs.TrySetResult(false);
+                    tcs.TrySetCanceled();
                 }
                 _pendingApprovals.Clear();
             }
@@ -86,21 +82,22 @@ namespace SpanCoder.Engine
             }
         }
 
-        private async Task RunAgentLoopAsync(string requestJson, CancellationToken token)
+        private async Task RunAgentLoopAsync(string requestJson, CancellationTokenSource requestCts)
         {
+            CancellationToken token = requestCts.Token;
             try
             {
                 var request = JsonSerializer.Deserialize<AiChatRequest>(requestJson, ContractsJsonContext.Default.AiChatRequest);
                 if (request == null)
                 {
-                    SendError("Error: Failed to deserialize AiChatRequest.");
+                    if (!token.IsCancellationRequested) SendError("Error: Failed to deserialize AiChatRequest.");
                     return;
                 }
 
                 string apiKey = GetApiKeyForProvider(request.Provider);
                 if (string.IsNullOrEmpty(apiKey) && !request.Provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
                 {
-                    SendError($"Error: API Key is not configured for provider '{request.Provider}'. Go to Tools -> Options -> AI Settings to configure.");
+                    if (!token.IsCancellationRequested) SendError($"Error: API Key is not configured for provider '{request.Provider}'. Go to Tools -> Options -> AI Settings to configure.");
                     return;
                 }
 
@@ -149,8 +146,11 @@ namespace SpanCoder.Engine
                         request.Model,
                         apiKey,
                         messages,
-                        tools
-                    );
+                        tools,
+                        token
+                    ).ConfigureAwait(false);
+
+                    if (token.IsCancellationRequested) return;
 
                     if (response == null || response.Choices.Count == 0)
                     {
@@ -180,7 +180,7 @@ namespace SpanCoder.Engine
                     {
                         foreach (var toolCall in assistantMsg.ToolCalls)
                         {
-                            if (token.IsCancellationRequested) break;
+                            if (token.IsCancellationRequested) return;
 
                             string toolName = toolCall.Function.Name;
                             string args = toolCall.Function.Arguments;
@@ -191,25 +191,28 @@ namespace SpanCoder.Engine
                             string toolOutput;
                             if (toolName == "execute_terminal_command" && !request.YoloMode)
                             {
-                                var tcs = new TaskCompletionSource<bool>();
+                                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                                 _pendingApprovals[toolCall.Id] = tcs;
+                                using var cancelReg = token.Register(() => tcs.TrySetCanceled(token));
 
                                 SendToolProgress(toolCall.Id, toolName, "pending_approval", $"Command requires approval: {args}");
 
                                 bool approved = false;
                                 try
                                 {
-                                    approved = await tcs.Task;
+                                    approved = await tcs.Task.ConfigureAwait(false);
                                 }
                                 finally
                                 {
                                     _pendingApprovals.TryRemove(toolCall.Id, out _);
                                 }
 
+                                if (token.IsCancellationRequested) return;
+
                                 if (approved)
                                 {
                                     SendToolProgress(toolCall.Id, toolName, "running", $"Executing {toolName}...");
-                                    toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args);
+                                    toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args, token).ConfigureAwait(false);
                                 }
                                 else
                                 {
@@ -218,8 +221,10 @@ namespace SpanCoder.Engine
                             }
                             else
                             {
-                                toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args);
+                                toolOutput = await _toolsRegistry.ExecuteToolInstanceAsync(toolName, args, token).ConfigureAwait(false);
                             }
+
+                            if (token.IsCancellationRequested) return;
 
                             if (toolOutput.StartsWith("Error:", StringComparison.OrdinalIgnoreCase))
                             {
@@ -248,14 +253,32 @@ namespace SpanCoder.Engine
                     }
                 }
 
-                if (loopCount >= maxLoops)
+                if (!token.IsCancellationRequested && loopCount >= maxLoops)
                 {
                     SendError("Error: Maximum autonomous loop iteration limit (15) reached to prevent runaway usage.");
                 }
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Stopped cleanly by user/next request; never emit stale error packets
+            }
             catch (Exception ex)
             {
-                SendError($"Error in agent loop: {ex.Message}");
+                if (!token.IsCancellationRequested)
+                {
+                    SendError($"Error in agent loop: {ex.Message}");
+                }
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_activeCts, requestCts))
+                    {
+                        _activeCts = null;
+                    }
+                }
+                requestCts.Dispose();
             }
         }
 

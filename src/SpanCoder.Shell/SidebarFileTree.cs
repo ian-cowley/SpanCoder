@@ -3,6 +3,8 @@ using System.IO;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 using Avalonia;
 using Avalonia.Controls;
@@ -36,10 +38,54 @@ namespace SpanCoder.Shell
         }
 
         private readonly Window? _ownerWindow;
+        private readonly CancellationTokenSource _treeCts = new();
+        private bool _treeCtsDisposed;
+
+        private CancellationToken TreeCancellationToken
+        {
+            get
+            {
+                try
+                {
+                    return _treeCtsDisposed ? new CancellationToken(canceled: true) : _treeCts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return new CancellationToken(canceled: true);
+                }
+            }
+        }
+
+        private void CancelAndDisposeTreeWork()
+        {
+            try
+            {
+                if (!_treeCtsDisposed && !_treeCts.IsCancellationRequested)
+                {
+                    _treeCts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (!_treeCtsDisposed)
+                {
+                    _treeCtsDisposed = true;
+                    _treeCts.Dispose();
+                }
+            }
+        }
 
         public SidebarFileTree(Window? ownerWindow = null)
         {
             _ownerWindow = ownerWindow;
+            if (_ownerWindow != null)
+            {
+                _ownerWindow.Closed += OnOwnerWindowClosed;
+            }
+            DetachedFromLogicalTree += OnDetachedFromLogicalTree;
             this.Background = Avalonia.Media.Brushes.Transparent;
             this.Foreground = Avalonia.Media.Brushes.LightGray;
             this.ItemsSource = _rootItems;
@@ -783,10 +829,10 @@ namespace SpanCoder.Shell
                 psi.ArgumentList.Add(result.Value.Name);
                 psi.ArgumentList.Add("-o");
                 psi.ArgumentList.Add(projectDir);
-                var process = System.Diagnostics.Process.Start(psi);
+                using var process = System.Diagnostics.Process.Start(psi);
                 if (process != null)
                 {
-                    await process.WaitForExitAsync();
+                    await process.WaitForExitAsync(TreeCancellationToken);
                 }
 
                 string projectFile = Path.Combine(projectDir, result.Value.Name + ".csproj");
@@ -882,7 +928,7 @@ namespace SpanCoder.Shell
                 }
             }
 
-            File.WriteAllLines(solutionPath, lines);
+            AtomicFileWriter.WriteAllLines(solutionPath, lines);
         }
 
         internal static void AddProjectToClassicSln(string solutionPath, string projectPath, string? targetFolder)
@@ -969,7 +1015,54 @@ namespace SpanCoder.Shell
                 }
             }
 
-            File.WriteAllLines(solutionPath, lines);
+            AtomicFileWriter.WriteAllLines(solutionPath, lines);
+        }
+
+        private void OnOwnerWindowClosed(object? sender, EventArgs e)
+        {
+            if (_ownerWindow != null)
+            {
+                _ownerWindow.Closed -= OnOwnerWindowClosed;
+            }
+            CancelAndDisposeTreeWork();
+        }
+
+        private void OnDetachedFromLogicalTree(object? sender, Avalonia.LogicalTree.LogicalTreeAttachmentEventArgs e)
+        {
+            DetachedFromLogicalTree -= OnDetachedFromLogicalTree;
+            if (_ownerWindow != null)
+            {
+                _ownerWindow.Closed -= OnOwnerWindowClosed;
+            }
+            CancelAndDisposeTreeWork();
+        }
+
+        internal static CancellationTokenRegistration RegisterSafeCancellation(CancellationToken ct, Action callback)
+        {
+            try
+            {
+                return ct.Register(callback);
+            }
+            catch (ObjectDisposedException)
+            {
+                callback();
+                return default;
+            }
+        }
+
+        private static void TryKillDotnetProcess(System.Diagnostics.Process process)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of child dotnet command on teardown.
+            }
         }
 
         private void UpdateStatus(string message)
@@ -1125,72 +1218,104 @@ namespace SpanCoder.Shell
 
         private async Task RunDotnetCommand(string workingDir, IReadOnlyList<string> arguments, string taskName)
         {
-            UpdateStatus($"{taskName} in progress...");
-
-            var shellWin = _ownerWindow as ShellWindow;
-            if (shellWin != null)
-            {
-                shellWin.FocusOutputTab("Build");
-                shellWin.AppendToOutput("Build", $"\n--- Starting {taskName} ---\n");
-            }
-
+            CancellationToken ownerToken = _ownerWindow is ShellWindow sw ? sw.WindowClosingToken : CancellationToken.None;
+            CancellationTokenSource? linkedCts = null;
             try
             {
-                var psi = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = "dotnet",
-                    WorkingDirectory = workingDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                foreach (string arg in arguments)
-                {
-                    psi.ArgumentList.Add(arg);
-                }
-
-                var process = new System.Diagnostics.Process { StartInfo = psi };
-                var outputBuilder = new System.Text.StringBuilder();
-
-                process.OutputDataReceived += (s, e) =>
-                {
-                    if (e.Data != null)
-                    {
-                        outputBuilder.AppendLine(e.Data);
-                        shellWin?.AppendToOutput("Build", e.Data + "\n");
-                    }
-                };
-                process.ErrorDataReceived += (s, e) =>
-                {
-                    if (e.Data != null)
-                    {
-                        outputBuilder.AppendLine(e.Data);
-                        shellWin?.AppendToOutput("Build", e.Data + "\n");
-                    }
-                };
-
-                process.Start();
-                process.BeginOutputReadLine();
-                process.BeginErrorReadLine();
-
-                await process.WaitForExitAsync();
-
-                if (process.ExitCode == 0)
-                {
-                    UpdateStatus($"{taskName} succeeded.");
-                    shellWin?.AppendToOutput("Build", $"\n[{taskName} Succeeded]\n");
-                }
-                else
-                {
-                    UpdateStatus($"{taskName} failed with exit code {process.ExitCode}.");
-                    shellWin?.AppendToOutput("Build", $"\n[{taskName} Failed with exit code {process.ExitCode}]\n");
-                }
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(TreeCancellationToken, ownerToken);
             }
-            catch (Exception ex)
+            catch (ObjectDisposedException)
             {
-                UpdateStatus($"{taskName} error: {ex.Message}");
-                shellWin?.AppendToOutput("Build", $"\n[Error executing {taskName}: {ex.Message}]\n");
+                return;
+            }
+
+            using (linkedCts)
+            {
+                CancellationToken ct = linkedCts.Token;
+                if (ct.IsCancellationRequested || (_ownerWindow is ShellWindow shellCheck && shellCheck.IsWindowClosed))
+                {
+                    return;
+                }
+
+                UpdateStatus($"{taskName} in progress...");
+
+                var shellWin = _ownerWindow as ShellWindow;
+                if (shellWin != null && !shellWin.IsWindowClosed)
+                {
+                    shellWin.FocusOutputTab("Build");
+                    shellWin.AppendToOutput("Build", $"\n--- Starting {taskName} ---\n");
+                }
+
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "dotnet",
+                        WorkingDirectory = workingDir,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    foreach (string arg in arguments)
+                    {
+                        psi.ArgumentList.Add(arg);
+                    }
+
+                    using var process = new System.Diagnostics.Process { StartInfo = psi };
+                    var outputBuilder = new System.Text.StringBuilder();
+
+                    process.OutputDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null && !ct.IsCancellationRequested && (shellWin == null || !shellWin.IsWindowClosed))
+                        {
+                            outputBuilder.AppendLine(e.Data);
+                            shellWin?.AppendToOutput("Build", e.Data + "\n");
+                        }
+                    };
+                    process.ErrorDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null && !ct.IsCancellationRequested && (shellWin == null || !shellWin.IsWindowClosed))
+                        {
+                            outputBuilder.AppendLine(e.Data);
+                            shellWin?.AppendToOutput("Build", e.Data + "\n");
+                        }
+                    };
+
+                    process.Start();
+                    using var cancelReg = RegisterSafeCancellation(ct, () => TryKillDotnetProcess(process));
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+
+                    await process.WaitForExitAsync(ct);
+                    if (ct.IsCancellationRequested || (shellWin != null && shellWin.IsWindowClosed)) return;
+
+                    if (process.ExitCode == 0)
+                    {
+                        UpdateStatus($"{taskName} succeeded.");
+                        shellWin?.AppendToOutput("Build", $"\n[{taskName} Succeeded]\n");
+                    }
+                    else
+                    {
+                        UpdateStatus($"{taskName} failed with exit code {process.ExitCode}.");
+                        shellWin?.AppendToOutput("Build", $"\n[{taskName} Failed with exit code {process.ExitCode}]\n");
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    if (!ct.IsCancellationRequested && (shellWin == null || !shellWin.IsWindowClosed))
+                    {
+                        UpdateStatus($"{taskName} error: {ex.Message}");
+                        shellWin?.AppendToOutput("Build", $"\n[Error executing {taskName}: {ex.Message}]\n");
+                    }
+                }
             }
         }
 
@@ -1205,7 +1330,7 @@ namespace SpanCoder.Shell
                 string filePath = Path.Combine(parentDir, fileName);
                 if (!File.Exists(filePath))
                 {
-                    File.WriteAllText(filePath, "");
+                    AtomicFileWriter.WriteAllText(filePath, "");
                 }
                 if (!string.IsNullOrEmpty(_rootPath))
                 {
@@ -1299,7 +1424,7 @@ namespace {ns}
     }}
 }}
 ";
-                File.WriteAllText(filePath, content);
+                AtomicFileWriter.WriteAllText(filePath, content);
                 if (!string.IsNullOrEmpty(_rootPath))
                 {
                     SetRootPath(_rootPath);
@@ -1311,12 +1436,47 @@ namespace {ns}
             }
         }
 
+        internal static System.Diagnostics.ProcessStartInfo BuildRevealInExplorerStartInfo(string path)
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                string args = Directory.Exists(path) ? $"\"{path}\"" : $"/select,\"{path}\"";
+                return new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = args,
+                    UseShellExecute = false
+                };
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                var macPsi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "open",
+                    UseShellExecute = false
+                };
+                macPsi.ArgumentList.Add("-R");
+                macPsi.ArgumentList.Add(path);
+                return macPsi;
+            }
+
+            string targetDir = Directory.Exists(path) ? path : (Path.GetDirectoryName(path) ?? ".");
+            var linuxPsi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "xdg-open",
+                UseShellExecute = false
+            };
+            linuxPsi.ArgumentList.Add(targetDir);
+            return linuxPsi;
+        }
+
         private void HandleRevealInExplorer(string path)
         {
             try
             {
-                string args = Directory.Exists(path) ? $"\"{path}\"" : $"/select,\"{path}\"";
-                System.Diagnostics.Process.Start("explorer.exe", args);
+                var psi = BuildRevealInExplorerStartInfo(path);
+                using var proc = System.Diagnostics.Process.Start(psi);
             }
             catch (Exception ex)
             {

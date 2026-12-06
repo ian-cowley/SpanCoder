@@ -10,7 +10,11 @@ namespace SpanCoder.Extensions.HtmlPreview
 {
     internal class Program
     {
+        internal const int MaxIpcFrameBytes = 64 * 1024 * 1024;
         private static readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
+
+        internal static bool IsValidFrameLength(int length) =>
+            length >= BinaryMessageSerializer.HeaderSize && length <= MaxIpcFrameBytes;
 
         internal static async Task Main(string[] args)
         {
@@ -73,16 +77,17 @@ namespace SpanCoder.Extensions.HtmlPreview
                 int len = BinaryMessageSerializer.WriteRegisterExtension(buffer, token, jsonBytes);
 
                 SpanCoderDiagnostics.LogInformation("[HtmlPreviewPlugin] Registering extension...");
-                await SendMessageAsync(stream, buffer, len);
+                await SendMessageAsync(stream, buffer, len, cancellationToken);
 
                 byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
                 while (client.Connected && !cancellationToken.IsCancellationRequested)
                 {
-                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length);
+                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, cancellationToken);
                     if (readBytes <= 0) break;
 
-                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header))
+                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header) || !IsValidFrameLength(header.Length))
                     {
+                        SpanCoderDiagnostics.LogWarning($"[HtmlPreviewPlugin] Rejected invalid frame length: {header.Length}");
                         break;
                     }
 
@@ -90,7 +95,8 @@ namespace SpanCoder.Extensions.HtmlPreview
                     Array.Copy(headerBuffer, 0, payload, 0, headerBuffer.Length);
                     if (header.Length > headerBuffer.Length)
                     {
-                        await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length);
+                        int bodyBytes = await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length, cancellationToken);
+                        if (bodyBytes < header.Length - headerBuffer.Length) break;
                     }
 
                     if (header.Type == MessageTypes.ExecuteExtensionCommandWithContext)
@@ -107,7 +113,7 @@ namespace SpanCoder.Extensions.HtmlPreview
                             byte[] updateBuf = new byte[updateSize];
                             int written = BinaryMessageSerializer.WriteUpdateExtensionPanel(updateBuf, "html-preview-panel", content);
 
-                            await SendMessageAsync(stream, updateBuf, written);
+                            await SendMessageAsync(stream, updateBuf, written, cancellationToken);
                         }
                     }
                     else if (header.Type == MessageTypes.ExtensionSettingChanged)
@@ -116,6 +122,9 @@ namespace SpanCoder.Extensions.HtmlPreview
                         SpanCoderDiagnostics.LogInformation($"[HtmlPreviewPlugin] Setting changed: {settingId} = {value}");
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -128,13 +137,13 @@ namespace SpanCoder.Extensions.HtmlPreview
             }
         }
 
-        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length)
+        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length, CancellationToken cancellationToken = default)
         {
-            await _writeLock.WaitAsync();
+            await _writeLock.WaitAsync(cancellationToken);
             try
             {
-                await stream.WriteAsync(buffer, 0, length);
-                await stream.FlushAsync();
+                await stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
             }
             finally
             {
@@ -142,12 +151,12 @@ namespace SpanCoder.Extensions.HtmlPreview
             }
         }
 
-        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count)
+        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
         {
             int totalRead = 0;
             while (totalRead < count)
             {
-                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead));
+                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead), cancellationToken);
                 if (read <= 0) return totalRead;
                 totalRead += read;
             }

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Glacier.Desktop.Windowing;
@@ -215,6 +216,12 @@ namespace SpanCoder.Shell
         private int _blockDragStartCol;
         private readonly List<LineState> _lineStates = new();
         private DispatcherTimer? _caretTimer;
+        private readonly EventHandler _caretTickHandler;
+        private bool _isSubscribedToSettings;
+
+        internal bool IsSubscribedToSettings => _isSubscribedToSettings;
+        internal bool IsCaretTimerEnabled => _caretTimer?.IsEnabled ?? false;
+        internal bool HasSoftwareBackbuffer => _softwareBackbuffer != null;
 
         private readonly List<DiagnosticItem> _diagnostics = new();
         private DispatcherTimer? _hoverTimer;
@@ -399,24 +406,63 @@ namespace SpanCoder.Shell
             Focusable = true;
             ClipToBounds = true;
             LoadSettings();
+            _isSubscribedToSettings = true;
             SettingsManager.SettingChanged += OnSettingChanged;
 
-            _caretTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(500)
-            };
-            _caretTimer.Tick += (s, e) =>
+            _caretTickHandler = (s, e) =>
             {
                 _caretVisible = !_caretVisible;
                 InvalidateVisual();
             };
-            _caretTimer.Start();
+            _caretTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(500)
+            };
+            _caretTimer.Tick += _caretTickHandler;
 
             _hoverTimer = new DispatcherTimer
             {
                 Interval = TimeSpan.FromMilliseconds(500)
             };
             _hoverTimer.Tick += HoverTimer_Tick;
+        }
+
+        protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
+        {
+            base.OnAttachedToLogicalTree(e);
+            if (!_isSubscribedToSettings)
+            {
+                SettingsManager.SettingChanged += OnSettingChanged;
+                _isSubscribedToSettings = true;
+            }
+            if (_caretTimer != null && !_caretTimer.IsEnabled)
+            {
+                _caretTimer.Start();
+            }
+        }
+
+        protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
+        {
+            base.OnDetachedFromLogicalTree(e);
+            DisposeResources();
+        }
+
+        internal void DisposeResources()
+        {
+            if (_isSubscribedToSettings)
+            {
+                SettingsManager.SettingChanged -= OnSettingChanged;
+                _isSubscribedToSettings = false;
+            }
+
+            _caretTimer?.Stop();
+            _hoverTimer?.Stop();
+
+            if (_softwareBackbuffer != null)
+            {
+                _softwareBackbuffer.Dispose();
+                _softwareBackbuffer = null;
+            }
         }
 
         private void LoadSettings()
@@ -481,9 +527,16 @@ namespace SpanCoder.Shell
 
         private void OnSettingChanged(string id)
         {
+            if (!_isSubscribedToSettings) return;
             if (id.StartsWith("editor.", StringComparison.OrdinalIgnoreCase))
             {
-                Dispatcher.UIThread.Post(() => LoadSettings());
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_isSubscribedToSettings)
+                    {
+                        LoadSettings();
+                    }
+                });
             }
         }
 
@@ -521,14 +574,7 @@ namespace SpanCoder.Shell
             colIndex = Math.Max(0, colIndex);
 
             long start = Document.GetLineStart(lineIndex);
-            long end = (lineIndex + 1 < Document.GetLineCount()) ? Document.GetLineStart(lineIndex + 1) : Document.Length;
-            int lineLen = (int)(end - start);
-
-            var lineSpan = Document.GetLine(lineIndex, out _, out var rented);
-            int printableLen = lineLen;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            int printableLen = GetPrintableLineLength(lineIndex);
 
             if (colIndex >= 0 && colIndex <= printableLen)
             {
@@ -550,23 +596,7 @@ namespace SpanCoder.Shell
             CaretLine = Math.Max(0, Math.Min(line, lineCount - 1));
 
             long start = Document.GetLineStart(CaretLine);
-            long end = (CaretLine + 1 < lineCount) ? Document.GetLineStart(CaretLine + 1) : Document.Length;
-            int lineLen = (int)(end - start);
-
-            if (lineLen > 0)
-            {
-                var lineSpan = Document.GetLine(CaretLine, out _, out var rented);
-                int printableLen = lineLen;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
-
-                CaretCol = Math.Max(0, Math.Min(col, printableLen));
-            }
-            else
-            {
-                CaretCol = 0;
-            }
+            CaretCol = Math.Max(0, Math.Min(col, GetPrintableLineLength(CaretLine)));
 
             CaretAbsoluteOffset = (int)start + CaretCol;
             _caretVisible = true;
@@ -581,7 +611,7 @@ namespace SpanCoder.Shell
             if (Document == null || Bounds.Height <= 0 || Bounds.Width <= 0) return;
 
             double dy = 0;
-            int caretVisibleIndex = _docToVisualLine.Length > CaretLine ? _docToVisualLine[CaretLine] : CaretLine;
+            int caretVisibleIndex = GetVisualLineIndexSafe(CaretLine);
             double caretTopY = caretVisibleIndex * LineHeight;
             double caretBottomY = (caretVisibleIndex + 1) * LineHeight;
 
@@ -714,25 +744,50 @@ namespace SpanCoder.Shell
             InvalidateVisual();
         }
 
+        internal int GetPrintableLineLength(int lineIndex)
+        {
+            if (Document == null) return 0;
+            int lineCount = Document.GetLineCount();
+            if (lineIndex < 0 || lineIndex >= lineCount) return 0;
+
+            long start = Document.GetLineStart(lineIndex);
+            long end = (lineIndex + 1 < lineCount) ? Document.GetLineStart(lineIndex + 1) : Document.Length;
+            int lineLen = (int)(end - start);
+            if (lineLen <= 0) return 0;
+
+            char[]? rented = null;
+            try
+            {
+                var lineSpan = Document.GetLine(lineIndex, out _, out rented);
+                int printableLen = Math.Min(lineLen, lineSpan.Length);
+                if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
+                if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
+                return printableLen;
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        internal int GetVisualLineIndexSafe(int docLine)
+        {
+            if (docLine < 0) return 0;
+            int lineCount = Document?.GetLineCount() ?? 0;
+            if (lineCount > 0 && docLine >= lineCount)
+            {
+                docLine = lineCount - 1;
+            }
+            return (uint)docLine < (uint)_docToVisualLine.Length ? _docToVisualLine[docLine] : docLine;
+        }
+
         private (int Line, int Col) ClampToPrintable(int line, int col)
         {
             if (Document == null) return (0, 0);
             int lineCount = Document.GetLineCount();
             int targetLine = Math.Max(0, Math.Min(line, lineCount - 1));
-            long start = Document.GetLineStart(targetLine);
-            long end = (targetLine + 1 < lineCount) ? Document.GetLineStart(targetLine + 1) : Document.Length;
-            int lineLen = (int)(end - start);
-            int clampedCol = 0;
-            if (lineLen > 0)
-            {
-                var lineSpan = Document.GetLine(targetLine, out _, out var rented);
-                int printableLen = lineLen;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
-                clampedCol = Math.Max(0, Math.Min(col, printableLen));
-            }
-            return (targetLine, clampedCol);
+            int printableLen = GetPrintableLineLength(targetLine);
+            return (targetLine, Math.Max(0, Math.Min(col, printableLen)));
         }
 
         private (int Line, int Col) GetNewCaretPosLeft(int line, int col, bool preventWrap = false)
@@ -750,32 +805,16 @@ namespace SpanCoder.Shell
 
             if (_visibleLines.Count > 0)
             {
-                int v = _docToVisualLine.Length > line ? _docToVisualLine[line] : 0;
+                int v = GetVisualLineIndexSafe(line);
                 if (v > 0)
                 {
                     int prevLine = _visibleLines[v - 1];
-                    long start = Document.GetLineStart(prevLine);
-                    long end = (prevLine + 1 < Document.GetLineCount()) ? Document.GetLineStart(prevLine + 1) : Document.Length;
-                    int prevLen = (int)(end - start);
-                    var lineSpan = Document.GetLine(prevLine, out _, out var rented);
-                    int printableLen = prevLen;
-                    if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-                    if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-                    if (rented != null) ArrayPool<char>.Shared.Return(rented);
-                    return (prevLine, printableLen);
+                    return (prevLine, GetPrintableLineLength(prevLine));
                 }
             }
             else if (line > 0)
             {
-                long start = Document.GetLineStart(line - 1);
-                long end = Document.GetLineStart(line);
-                int prevLen = (int)(end - start);
-                var lineSpan = Document.GetLine(line - 1, out _, out var rented);
-                int printableLen = prevLen;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-                if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
-                return (line - 1, printableLen);
+                return (line - 1, GetPrintableLineLength(line - 1));
             }
             return (line, col);
         }
@@ -784,14 +823,7 @@ namespace SpanCoder.Shell
         {
             if (Document == null) return (0, 0);
             int lineCount = Document.GetLineCount();
-            long start = Document.GetLineStart(line);
-            long end = (line + 1 < lineCount) ? Document.GetLineStart(line + 1) : Document.Length;
-            int lineLen = (int)(end - start);
-            var lineSpan = Document.GetLine(line, out _, out var rented);
-            int printableLen = lineLen;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            int printableLen = GetPrintableLineLength(line);
 
             if (col < printableLen)
             {
@@ -805,7 +837,7 @@ namespace SpanCoder.Shell
 
             if (_visibleLines.Count > 0)
             {
-                int v = _docToVisualLine.Length > line ? _docToVisualLine[line] : 0;
+                int v = GetVisualLineIndexSafe(line);
                 if (v + 1 < _visibleLines.Count)
                 {
                     return (_visibleLines[v + 1], 0);
@@ -823,7 +855,7 @@ namespace SpanCoder.Shell
             if (Document == null) return (0, 0);
             if (_visibleLines.Count > 0)
             {
-                int v = _docToVisualLine.Length > line ? _docToVisualLine[line] : 0;
+                int v = GetVisualLineIndexSafe(line);
                 if (v > 0)
                 {
                     return ClampToPrintable(_visibleLines[v - 1], col);
@@ -841,7 +873,7 @@ namespace SpanCoder.Shell
             if (Document == null) return (0, 0);
             if (_visibleLines.Count > 0)
             {
-                int v = _docToVisualLine.Length > line ? _docToVisualLine[line] : 0;
+                int v = GetVisualLineIndexSafe(line);
                 if (v + 1 < _visibleLines.Count)
                 {
                     return ClampToPrintable(_visibleLines[v + 1], col);

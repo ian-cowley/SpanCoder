@@ -22,6 +22,7 @@ namespace SpanCoder.App
         private Process? _engineProcess;
         private readonly object _writeLock = new();
         private readonly CancellationTokenSource _cts = new();
+        private volatile bool _disposed;
 
         private readonly string? _remoteHost;
         private readonly int _remotePort;
@@ -127,7 +128,7 @@ namespace SpanCoder.App
             {
                 try
                 {
-                    while (!_cts.Token.IsCancellationRequested)
+                    while (!_disposed && !_cts.IsCancellationRequested)
                     {
                         string? line = await _engineProcess.StandardOutput.ReadLineAsync();
                         if (line == null) break;
@@ -143,7 +144,7 @@ namespace SpanCoder.App
             {
                 try
                 {
-                    while (!_cts.Token.IsCancellationRequested)
+                    while (!_disposed && !_cts.IsCancellationRequested)
                     {
                         string? line = await _engineProcess.StandardError.ReadLineAsync();
                         if (line == null) break;
@@ -242,6 +243,19 @@ namespace SpanCoder.App
             {
                 TrackOutgoingMessage(message);
             }
+            else if (header.Type == MessageTypes.CloseDocument)
+            {
+                int origDocId = header.DocumentId;
+                int targetDocId = _oldToNewIdMap.TryGetValue(origDocId, out int mappedId) ? mappedId : origDocId;
+                if (targetDocId != origDocId)
+                {
+                    byte[] mappedMsg = new byte[BinaryMessageSerializer.HeaderSize];
+                    BinaryMessageSerializer.WriteCloseDocument(mappedMsg, targetDocId);
+                    message = mappedMsg;
+                }
+
+                CleanupClosedDocumentMirror(origDocId, targetDocId);
+            }
 
             if (_stream == null) return;
 
@@ -272,6 +286,29 @@ namespace SpanCoder.App
             return doc;
         }
 
+        private void CleanupClosedDocumentMirror(int originalDocId, int targetDocId)
+        {
+            _oldToNewIdMap.TryRemove(originalDocId, out _);
+
+            if (_trackedStates.TryRemove(originalDocId, out var removedOrig))
+            {
+                _pathToOldIdMap.TryRemove(removedOrig.FilePath, out _);
+            }
+            if (targetDocId != originalDocId && _trackedStates.TryRemove(targetDocId, out var removedTarget))
+            {
+                _pathToOldIdMap.TryRemove(removedTarget.FilePath, out _);
+            }
+
+            if (_documentMirrors.TryRemove(targetDocId, out var targetMirror))
+            {
+                targetMirror.Dispose();
+            }
+            if (targetDocId != originalDocId && _documentMirrors.TryRemove(originalDocId, out var origMirror))
+            {
+                origMirror.Dispose();
+            }
+        }
+
         private void TrackOutgoingMessage(ReadOnlySpan<byte> message)
         {
             if (_isRecovering) return; // Don't record history during recovery replays
@@ -296,7 +333,7 @@ namespace SpanCoder.App
         {
             byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
 
-            while (!_cts.Token.IsCancellationRequested)
+            while (!_disposed && !_cts.IsCancellationRequested)
             {
                 try
                 {
@@ -337,8 +374,19 @@ namespace SpanCoder.App
                         // Process incoming message locally (mirroring)
                         ProcessIncomingMessage(translated);
 
+                        // Project LoadFileResponse to DocumentChanged for listener compatibility while keeping mirror state isolated
+                        byte[] dispatched = ProjectOutgoingUiMessage(translated);
+
+                        // Never expose a pooled ArrayPool buffer to external subscribers past finally Return(rented)
+                        if (ReferenceEquals(dispatched, rented))
+                        {
+                            byte[] ownedCopy = new byte[messageLength];
+                            Buffer.BlockCopy(rented, 0, ownedCopy, 0, messageLength);
+                            dispatched = ownedCopy;
+                        }
+
                         // Dispatch to UI listeners
-                        MessageReceived?.Invoke(translated);
+                        MessageReceived?.Invoke(dispatched);
                     }
                     finally
                     {
@@ -356,39 +404,48 @@ namespace SpanCoder.App
             }
         }
 
+        private static byte[] ProjectOutgoingUiMessage(byte[] message)
+        {
+            if (!BinaryMessageSerializer.TryParseHeader(message, out var header))
+                return message;
+
+            if (header.Type == MessageTypes.LoadFileResponse)
+            {
+                var text = BinaryMessageSerializer.ParseLoadFileResponse(message, out int docId);
+                byte[] projected = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) * 2 + text.Length * sizeof(char)];
+                BinaryMessageSerializer.WriteDocumentChanged(projected, docId, 0, text.Length, 0, text);
+                return projected;
+            }
+
+            return message;
+        }
+
         private void ProcessIncomingMessage(ReadOnlySpan<byte> message)
         {
             if (!BinaryMessageSerializer.TryParseHeader(message, out var header)) return;
             LogHelper.Log($"[IpcConnection] ProcessIncomingMessage: Type={header.Type}, DocumentId={header.DocumentId}, Length={header.Length}");
 
-            if (header.Type == MessageTypes.DocumentChanged)
+            if (header.Type == MessageTypes.LoadFileResponse)
+            {
+                var text = BinaryMessageSerializer.ParseLoadFileResponse(message, out int docId);
+
+                if (!_isRecovering && _pendingLoadFiles.TryDequeue(out string? filePath))
+                {
+                    _pathToOldIdMap[filePath] = docId;
+                    _trackedStates[docId] = new DocumentState
+                    {
+                        OldId = docId,
+                        FilePath = filePath
+                    };
+                }
+
+                ReplaceLocalMirror(docId, text);
+            }
+            else if (header.Type == MessageTypes.DocumentChanged)
             {
                 var text = BinaryMessageSerializer.ParseDocumentChanged(message, out int docId, out int offset, out int addedLength, out int deletedLength);
 
-                if (_isRecovering)
-                {
-                    // During recovery, update local mirrors
-                    UpdateLocalMirror(docId, offset, addedLength, deletedLength, text);
-                    return;
-                }
-
-                // Normal execution
-                // 1. Map pending LoadFile paths to the document ID
-                if (offset == 0 && deletedLength == 0 && addedLength == text.Length)
-                {
-                    if (_pendingLoadFiles.TryDequeue(out string? filePath))
-                    {
-                        _pathToOldIdMap[filePath] = docId;
-                        var state = new DocumentState
-                        {
-                            OldId = docId,
-                            FilePath = filePath
-                        };
-                        _trackedStates[docId] = state;
-                    }
-                }
-
-                // 2. Synchronize local document mirror
+                // Incremental edits only: NEVER treat DocumentChanged (even at offset 0) as a file reload
                 UpdateLocalMirror(docId, offset, addedLength, deletedLength, text);
             }
             else if (header.Type == MessageTypes.BatchEditResponse)
@@ -404,71 +461,88 @@ namespace SpanCoder.App
                 && !Avalonia.Threading.Dispatcher.UIThread.CheckAccess();
         }
 
+        private string ResolveFilePathForDoc(int docId)
+        {
+            if (_trackedStates.TryGetValue(docId, out var state))
+            {
+                return state.FilePath;
+            }
+
+            foreach (var kvp in _pathToOldIdMap)
+            {
+                if (kvp.Value == docId)
+                {
+                    return kvp.Key;
+                }
+            }
+
+            return "";
+        }
+
+        private void ReplaceLocalMirror(int docId, ReadOnlySpan<char> text)
+        {
+            if (_disposed) return;
+
+            if (ShouldDispatchMirrorToUiThread())
+            {
+                string textStr = text.ToString();
+                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (_disposed) return;
+                    ReplaceLocalMirror(docId, textStr.AsSpan());
+                });
+                return;
+            }
+
+            if (_documentMirrors.TryGetValue(docId, out var existing))
+            {
+                existing.Dispose();
+            }
+
+            char[] mirrorBuffer = new char[text.Length];
+            text.CopyTo(mirrorBuffer);
+            string filePath = ResolveFilePathForDoc(docId);
+            _documentMirrors[docId] = new Document(docId, new ReadOnlyMemory<char>(mirrorBuffer), filePath);
+        }
+
         private void UpdateLocalMirror(int docId, int offset, int addedLength, int deletedLength, ReadOnlySpan<char> insertedText)
         {
+            if (_disposed) return;
+
             if (ShouldDispatchMirrorToUiThread())
             {
                 string textStr = insertedText.ToString();
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
+                    if (_disposed) return;
                     UpdateLocalMirror(docId, offset, addedLength, deletedLength, textStr.AsSpan());
                 });
                 return;
             }
 
-            if (offset == 0 && deletedLength == 0 && addedLength == insertedText.Length)
+            // Incremental edit ONLY: never dispose or replace an existing mirror here.
+            if (_documentMirrors.TryGetValue(docId, out var doc))
             {
-                // File load or reload
-                if (_documentMirrors.TryGetValue(docId, out var existing))
+                if (deletedLength > 0)
                 {
-                    existing.Dispose();
+                    doc.Delete(offset, deletedLength);
                 }
-                // Allocate a contiguous buffer copy for the mirror
-                char[] mirrorBuffer = new char[insertedText.Length];
-                insertedText.CopyTo(mirrorBuffer);
-
-                string filePath = "";
-                if (_trackedStates.TryGetValue(docId, out var state))
+                if (addedLength > 0)
                 {
-                    filePath = state.FilePath;
-                }
-                else
-                {
-                    foreach (var kvp in _pathToOldIdMap)
-                    {
-                        if (kvp.Value == docId)
-                        {
-                            filePath = kvp.Key;
-                            break;
-                        }
-                    }
-                }
-
-                _documentMirrors[docId] = new Document(docId, new ReadOnlyMemory<char>(mirrorBuffer), filePath);
-            }
-            else
-            {
-                // Incremental edit
-                if (_documentMirrors.TryGetValue(docId, out var doc))
-                {
-                    if (deletedLength > 0)
-                    {
-                        doc.Delete(offset, deletedLength);
-                    }
-                    if (addedLength > 0)
-                    {
-                        doc.Insert(offset, insertedText);
-                    }
+                    doc.Insert(offset, insertedText);
                 }
             }
         }
 
         private void UpdateLocalMirrorForBatch(int docId, TextEdit[] edits)
         {
+            if (_disposed) return;
+
             if (ShouldDispatchMirrorToUiThread())
             {
                 Avalonia.Threading.Dispatcher.UIThread.Post(() =>
                 {
+                    if (_disposed) return;
                     UpdateLocalMirrorForBatch(docId, edits);
                 });
                 return;
@@ -525,7 +599,11 @@ namespace SpanCoder.App
                     SpanCoderDiagnostics.LogDebug($"[IpcConnection] Kill lingering process skipped: {ex.Message}");
                 }
 
-                // 3. Clear current document mirrors
+                // 3. Dispose and clear current document mirrors
+                foreach (var doc in _documentMirrors.Values)
+                {
+                    doc.Dispose();
+                }
                 _documentMirrors.Clear();
                 _oldToNewIdMap.Clear();
 
@@ -568,26 +646,48 @@ namespace SpanCoder.App
                     _stream.Flush();
                 }
 
-                // Read the DocumentChanged confirmation packet synchronously
+                // Read strictly until LoadFileResponse (never break on DocumentChanged from prior replayed edits)
+                const int maxIpcMessageBytes = 64 * 1024 * 1024;
                 byte[] responseHeader = new byte[BinaryMessageSerializer.HeaderSize];
-                ReadExactly(_stream!, responseHeader, 0, responseHeader.Length);
-                BinaryMessageSerializer.TryParseHeader(responseHeader, out var header);
-
-                byte[] responsePayload = new byte[header.Length];
-                Array.Copy(responseHeader, 0, responsePayload, 0, responseHeader.Length);
-                if (header.Length > responseHeader.Length)
+                byte[] responsePayload;
+                MessageHeader header;
+                while (true)
                 {
-                    ReadExactly(_stream!, responsePayload, responseHeader.Length, header.Length - responseHeader.Length);
+                    ReadExactly(_stream!, responseHeader, 0, responseHeader.Length);
+                    if (!BinaryMessageSerializer.TryParseHeader(responseHeader, out header) ||
+                        header.Length < BinaryMessageSerializer.HeaderSize ||
+                        header.Length > maxIpcMessageBytes)
+                    {
+                        throw new InvalidDataException($"Invalid IPC replay frame length: {header.Length}");
+                    }
+
+                    responsePayload = new byte[header.Length];
+                    Array.Copy(responseHeader, 0, responsePayload, 0, responseHeader.Length);
+                    if (header.Length > responseHeader.Length)
+                    {
+                        ReadExactly(_stream!, responsePayload, responseHeader.Length, header.Length - responseHeader.Length);
+                    }
+
+                    if (header.Type == MessageTypes.LoadFileResponse)
+                    {
+                        break;
+                    }
+
+                    // Apply any interleaved DocumentChanged / BatchEditResponse from earlier replayed edits
+                    if (header.Type == MessageTypes.DocumentChanged || header.Type == MessageTypes.BatchEditResponse)
+                    {
+                        ProcessIncomingMessage(responsePayload);
+                        MessageReceived?.Invoke(responsePayload);
+                    }
                 }
 
-                // Parse the loaded DocumentChanged packet
-                var text = BinaryMessageSerializer.ParseDocumentChanged(responsePayload, out int newDocId, out int offset, out int addedLength, out int deletedLength);
-                
+                ReadOnlySpan<char> text = BinaryMessageSerializer.ParseLoadFileResponse(responsePayload, out int newDocId);
+
                 // Map the old document ID to the new document ID
                 _oldToNewIdMap[state.OldId] = newDocId;
-                
+
                 // Update the local mirror
-                UpdateLocalMirror(newDocId, offset, addedLength, deletedLength, text);
+                ReplaceLocalMirror(newDocId, text);
 
                 // Replay the edits
                 SpanCoderDiagnostics.LogInformation($"[IpcConnection] Replaying {state.EditHistory.Count} edits for {state.FilePath}...");
@@ -679,7 +779,10 @@ namespace SpanCoder.App
 
         public void Dispose()
         {
-            _cts.Cancel();
+            if (_disposed) return;
+            _disposed = true;
+
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
             _stream?.Close();
             _client?.Close();
             _listener?.Stop();
@@ -695,12 +798,19 @@ namespace SpanCoder.App
             {
                 SpanCoderDiagnostics.LogDebug($"[IpcConnection] Dispose kill skipped: {ex.Message}");
             }
-            
+            finally
+            {
+                _engineProcess?.Dispose();
+                _engineProcess = null;
+            }
+
             foreach (var doc in _documentMirrors.Values)
             {
                 doc.Dispose();
             }
             _documentMirrors.Clear();
+
+            try { _cts.Dispose(); } catch (ObjectDisposedException) { }
         }
 
         private byte[] TranslateIncomingMessage(byte[] message)

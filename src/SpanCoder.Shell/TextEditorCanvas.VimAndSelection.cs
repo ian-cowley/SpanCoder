@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -76,9 +77,16 @@ namespace SpanCoder.Shell
                     int chunkLen = selEndInLine - selStartInLine;
                     if (chunkLen > 0)
                     {
-                        var lineSpan = Document.GetLine(i, out _, out var rented);
-                        sb.Append(lineSpan.Slice(selStartInLine, chunkLen).ToString());
-                        if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                        char[]? rented = null;
+                        try
+                        {
+                            var lineSpan = Document.GetLine(i, out _, out rented);
+                            sb.Append(lineSpan.Slice(selStartInLine, chunkLen).ToString());
+                        }
+                        finally
+                        {
+                            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                        }
 
                         remaining -= chunkLen;
                         currentOffset += chunkLen;
@@ -111,15 +119,18 @@ namespace SpanCoder.Shell
             for (int i = 0; i < _extraCarets.Count; i++)
             {
                 var extra = _extraCarets[i];
-                int newOffset = AdjustOffset(extra.AbsoluteOffset, edits);
-                var (l, c) = GetLineColFromOffset(newOffset);
+                int newOffset = Math.Clamp(AdjustOffset(extra.AbsoluteOffset, edits), 0, Document.Length);
+                var (rawLine, rawCol) = GetLineColFromOffset(newOffset);
+                var (clampedLine, clampedCol) = ClampToPrintable(rawLine, rawCol);
+                int clampedOffset = (int)Document.GetLineStart(clampedLine) + clampedCol;
                 _extraCarets[i] = new ExtraCaret
                 {
-                    Line = l,
-                    Col = c,
-                    AbsoluteOffset = newOffset
+                    Line = clampedLine,
+                    Col = clampedCol,
+                    AbsoluteOffset = clampedOffset
                 };
             }
+            DeduplicateExtraCarets();
             LogHelper.Log($"[TextEditorCanvas] AdjustCaretsForBatch: afterMainOffset={GetCaretAbsoluteOffset()}, extraCaretsCount={_extraCarets.Count}");
 
             if (!string.IsNullOrEmpty(_searchQuery))
@@ -131,26 +142,49 @@ namespace SpanCoder.Shell
 
         private int AdjustOffset(int originalOffset, TextEdit[] edits)
         {
-            int offset = originalOffset;
-            foreach (var edit in edits)
+            int offset = Math.Max(0, originalOffset);
+            // EngineHost.HandleBatchEditRequest sorts edits descending by offset so earlier edits do not shift later ones.
+            foreach (var edit in edits.OrderByDescending(e => e.Offset))
             {
-                if (!string.IsNullOrEmpty(edit.Text))
+                int addedLen = edit.Text?.Length ?? 0;
+                int delLen = Math.Max(0, edit.DeleteLength);
+
+                if (edit.Offset < offset)
                 {
-                    if (edit.Offset <= originalOffset)
+                    if (offset < edit.Offset + delLen)
                     {
-                        offset += edit.Text.Length;
+                        offset = edit.Offset + addedLen;
+                    }
+                    else
+                    {
+                        offset += addedLen - delLen;
                     }
                 }
-                if (edit.DeleteLength > 0)
+                else if (edit.Offset == offset && addedLen > 0)
                 {
-                    if (edit.Offset < originalOffset)
-                    {
-                        int shift = Math.Min(originalOffset - edit.Offset, edit.DeleteLength);
-                        offset -= shift;
-                    }
+                    offset += addedLen;
                 }
             }
+
+            if (Document != null)
+            {
+                offset = Math.Clamp(offset, 0, Document.Length);
+            }
             return offset;
+        }
+
+        internal void AddExtraCaret(int line, int col)
+        {
+            if (Document == null) return;
+            var (clampedLine, clampedCol) = ClampToPrintable(line, col);
+            int offset = (int)Document.GetLineStart(clampedLine) + clampedCol;
+            _extraCarets.Add(new ExtraCaret
+            {
+                Line = clampedLine,
+                Col = clampedCol,
+                AbsoluteOffset = offset
+            });
+            DeduplicateExtraCarets();
         }
 
         private void DeduplicateExtraCarets()
@@ -176,30 +210,24 @@ namespace SpanCoder.Shell
         private string GetLeadingWhitespace(int lineIndex, int caretCol)
         {
             if (Document == null) return "";
-            var lineSpan = Document.GetLine(lineIndex, out _, out var rented);
-            int len = 0;
-            while (len < lineSpan.Length && len < caretCol && (lineSpan[len] == ' ' || lineSpan[len] == '\t'))
+            char[]? rented = null;
+            try
             {
-                len++;
+                var lineSpan = Document.GetLine(lineIndex, out _, out rented);
+                int len = 0;
+                while (len < lineSpan.Length && len < caretCol && (lineSpan[len] == ' ' || lineSpan[len] == '\t'))
+                {
+                    len++;
+                }
+                return new string(lineSpan.Slice(0, len));
             }
-            string ws = new string(lineSpan.Slice(0, len));
-            if (rented != null) ArrayPool<char>.Shared.Return(rented);
-            return ws;
+            finally
+            {
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+            }
         }
 
-        private int GetLineLength(int lineIndex)
-        {
-            if (Document == null) return 0;
-            long start = Document.GetLineStart(lineIndex);
-            long end = (lineIndex + 1 < Document.GetLineCount()) ? Document.GetLineStart(lineIndex + 1) : Document.Length;
-            int len = (int)(end - start);
-            var lineSpan = Document.GetLine(lineIndex, out _, out var rented);
-            int printableLen = len;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\n') printableLen--;
-            if (printableLen > 0 && lineSpan[printableLen - 1] == '\r') printableLen--;
-            if (rented != null) ArrayPool<char>.Shared.Return(rented);
-            return printableLen;
-        }
+        private int GetLineLength(int lineIndex) => GetPrintableLineLength(lineIndex);
 
         private void VimMoveWord(bool forward)
         {
@@ -264,7 +292,7 @@ namespace SpanCoder.Shell
             }
         }
 
-        private void VimDeleteCurrentLine()
+        internal void VimDeleteCurrentLine()
         {
             if (Document == null) return;
             int lineCount = Document.GetLineCount();
@@ -281,7 +309,19 @@ namespace SpanCoder.Shell
                 end = Document.Length;
                 if (start > 0)
                 {
-                    start--;
+                    string trailing = Document.GetTextRange((int)(start - 1), 1);
+                    if (trailing == "\n")
+                    {
+                        start--;
+                        if (start > 0 && Document.GetTextRange((int)(start - 1), 1) == "\r")
+                        {
+                            start--;
+                        }
+                    }
+                    else if (trailing == "\r")
+                    {
+                        start--;
+                    }
                 }
             }
 
@@ -289,7 +329,7 @@ namespace SpanCoder.Shell
             if (len > 0)
             {
                 TextDeleteReceived?.Invoke((int)start, len);
-                int newLine = Math.Max(0, Math.Min(CaretLine, Document.GetLineCount() - 1));
+                int newLine = Math.Max(0, Math.Min(CaretLine, Math.Max(0, Document.GetLineCount() - 1)));
                 MoveCaret(newLine, 0);
             }
         }
@@ -388,13 +428,20 @@ namespace SpanCoder.Shell
                     {
                         if (Document != null)
                         {
-                            var lineSpan = Document.GetLine(CaretLine, out _, out var rented);
                             int idx = 0;
-                            while (idx < lineSpan.Length && (lineSpan[idx] == ' ' || lineSpan[idx] == '\t'))
+                            char[]? rented = null;
+                            try
                             {
-                                idx++;
+                                var lineSpan = Document.GetLine(CaretLine, out _, out rented);
+                                while (idx < lineSpan.Length && (lineSpan[idx] == ' ' || lineSpan[idx] == '\t'))
+                                {
+                                    idx++;
+                                }
                             }
-                            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                            finally
+                            {
+                                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                            }
                             MoveCaret(CaretLine, idx);
                         }
                         SetVimMode(VimMode.Insert);
@@ -496,23 +543,25 @@ namespace SpanCoder.Shell
         private bool IsCaretOnWord()
         {
             if (Document == null) return false;
+            char[]? rented = null;
             try
             {
-                var lineSpan = Document.GetLine(CaretLine, out _, out var rented);
+                var lineSpan = Document.GetLine(CaretLine, out _, out rented);
                 if (CaretCol < 0 || CaretCol >= lineSpan.Length)
                 {
-                    if (rented != null) ArrayPool<char>.Shared.Return(rented);
                     return false;
                 }
                 char c = lineSpan[CaretCol];
-                bool isWord = char.IsLetterOrDigit(c) || c == '_';
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
-                return isWord;
+                return char.IsLetterOrDigit(c) || c == '_';
             }
             catch (Exception ex) when (ex is ArgumentOutOfRangeException or IndexOutOfRangeException)
             {
                 SpanCoderDiagnostics.LogDebug($"[TextEditorCanvas] IsCaretOnWord check failed: {ex.Message}");
                 return false;
+            }
+            finally
+            {
+                if (rented != null) ArrayPool<char>.Shared.Return(rented);
             }
         }
 
@@ -521,51 +570,63 @@ namespace SpanCoder.Shell
             if (Document == null) return;
             if (line < 0 || line >= Document.GetLineCount()) return;
 
-            var lineSpan = Document.GetLine(line, out _, out var rentedBuffer);
-            if (col < 0 || col > lineSpan.Length)
+            int newSelectionEndOffset = -1;
+            char[]? rentedBuffer = null;
+            try
+            {
+                var lineSpan = Document.GetLine(line, out _, out rentedBuffer);
+                if (col < 0 || col > lineSpan.Length)
+                {
+                    return;
+                }
+
+                int targetCol = Math.Min(col, lineSpan.Length - 1);
+                if (targetCol >= 0)
+                {
+                    char c = lineSpan[targetCol];
+                    bool isWordChar = char.IsLetterOrDigit(c) || c == '_';
+
+                    int startCol = targetCol;
+                    int endCol = targetCol;
+
+                    if (isWordChar)
+                    {
+                        while (startCol > 0 && (char.IsLetterOrDigit(lineSpan[startCol - 1]) || lineSpan[startCol - 1] == '_'))
+                        {
+                            startCol--;
+                        }
+                        while (endCol < lineSpan.Length - 1 && (char.IsLetterOrDigit(lineSpan[endCol + 1]) || lineSpan[endCol + 1] == '_'))
+                        {
+                            endCol++;
+                        }
+                    }
+                    else if (char.IsWhiteSpace(c))
+                    {
+                        while (startCol > 0 && char.IsWhiteSpace(lineSpan[startCol - 1]))
+                        {
+                            startCol--;
+                        }
+                        while (endCol < lineSpan.Length - 1 && char.IsWhiteSpace(lineSpan[endCol + 1]))
+                        {
+                            endCol++;
+                        }
+                    }
+
+                    long lineStart = Document.GetLineStart(line);
+                    _selectionStartOffset = (int)lineStart + startCol;
+                    _selectionEndOffset = (int)lineStart + endCol + 1;
+                    newSelectionEndOffset = _selectionEndOffset;
+                }
+            }
+            finally
             {
                 if (rentedBuffer != null) ArrayPool<char>.Shared.Return(rentedBuffer);
-                return;
             }
 
-            int targetCol = Math.Min(col, lineSpan.Length - 1);
-            if (targetCol >= 0)
+            if (newSelectionEndOffset >= 0)
             {
-                char c = lineSpan[targetCol];
-                bool isWordChar = char.IsLetterOrDigit(c) || c == '_';
-
-                int startCol = targetCol;
-                int endCol = targetCol;
-
-                if (isWordChar)
-                {
-                    while (startCol > 0 && (char.IsLetterOrDigit(lineSpan[startCol - 1]) || lineSpan[startCol - 1] == '_'))
-                    {
-                        startCol--;
-                    }
-                    while (endCol < lineSpan.Length - 1 && (char.IsLetterOrDigit(lineSpan[endCol + 1]) || lineSpan[endCol + 1] == '_'))
-                    {
-                        endCol++;
-                    }
-                }
-                else if (char.IsWhiteSpace(c))
-                {
-                    while (startCol > 0 && char.IsWhiteSpace(lineSpan[startCol - 1]))
-                    {
-                        startCol--;
-                    }
-                    while (endCol < lineSpan.Length - 1 && char.IsWhiteSpace(lineSpan[endCol + 1]))
-                    {
-                        endCol++;
-                    }
-                }
-
-                long lineStart = Document.GetLineStart(line);
-                _selectionStartOffset = (int)lineStart + startCol;
-                _selectionEndOffset = (int)lineStart + endCol + 1;
-                MoveCaretToOffset(_selectionEndOffset);
+                MoveCaretToOffset(newSelectionEndOffset);
             }
-            if (rentedBuffer != null) ArrayPool<char>.Shared.Return(rentedBuffer);
         }
 
         public void SelectLineAt(int line)

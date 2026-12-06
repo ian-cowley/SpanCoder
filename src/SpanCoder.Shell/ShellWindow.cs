@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
@@ -124,6 +125,39 @@ namespace SpanCoder.Shell
         private Action? _keybindingsChangedHandler;
         private Action<string>? _settingChangedHandler;
         private volatile bool _isWindowClosed;
+        private readonly CancellationTokenSource _windowCts = new();
+        private bool _windowCtsDisposed;
+
+        internal bool IsWindowClosed => _isWindowClosed;
+
+        internal CancellationToken WindowClosingToken
+        {
+            get
+            {
+                try
+                {
+                    return _windowCtsDisposed ? new CancellationToken(canceled: true) : _windowCts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return new CancellationToken(canceled: true);
+                }
+            }
+        }
+
+        private void CancelWindowWork()
+        {
+            try
+            {
+                if (!_windowCtsDisposed && !_windowCts.IsCancellationRequested)
+                {
+                    _windowCts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
         private CommandPalette _commandPalette = null!;
         
         private SidebarFileTree _fileTree = null!;
@@ -390,32 +424,48 @@ namespace SpanCoder.Shell
 
         private void UpdateStatusBarText(string text)
         {
+            if (_isWindowClosed) return;
             if (Dispatcher.UIThread.CheckAccess())
             {
                 _statusBar.Text = text;
             }
             else
             {
-                Dispatcher.UIThread.Post(() => _statusBar.Text = text);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_isWindowClosed)
+                    {
+                        _statusBar.Text = text;
+                    }
+                });
+            }
+        }
+
+        protected override void OnOpened(EventArgs e)
+        {
+            base.OnOpened(e);
+            if (!_isWindowClosed && _gitTimer != null && !_gitTimer.IsEnabled)
+            {
+                _gitTimer.Start();
             }
         }
 
         protected override void OnClosed(EventArgs e)
         {
             _isWindowClosed = true;
+            CancelWindowWork();
+            var engineDisposable = _engine as IDisposable;
+            DisconnectEngine();
+            try
+            {
+                engineDisposable?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogError($"[Shell] Error disposing engine connection: {ex.Message}");
+            }
             base.OnClosed(e);
-            if (_keybindingsChangedHandler != null)
-            {
-                KeybindingsManager.KeybindingsChanged -= _keybindingsChangedHandler;
-                _keybindingsChangedHandler = null;
-            }
-            if (_settingChangedHandler != null)
-            {
-                SettingsManager.SettingChanged -= _settingChangedHandler;
-                _settingChangedHandler = null;
-            }
-            _gitTimer?.Stop();
-            _ghostTextTimer?.Stop();
+            DisposeUiResources();
             _terminalPty?.Dispose();
             foreach (var extId in _mockExtensionConnections.Keys.ToList())
             {
@@ -426,6 +476,16 @@ namespace SpanCoder.Shell
 
         private bool _bypassClosingCheck = false;
 
+        internal List<OpenDocument> GetDeduplicatedDirtyDocuments()
+        {
+            return _editorPanes
+                .SelectMany(p => p.OpenDocuments)
+                .Where(d => d.IsDirty)
+                .GroupBy(d => d.Id)
+                .Select(g => g.First())
+                .ToList();
+        }
+
         protected override void OnClosing(WindowClosingEventArgs e)
         {
             if (_bypassClosingCheck)
@@ -434,12 +494,15 @@ namespace SpanCoder.Shell
                 return;
             }
 
-            var dirtyDocs = _editorPanes.SelectMany(p => p.OpenDocuments).Where(d => d.IsDirty).ToList();
-            if (dirtyDocs.Count > 0)
+            if (!_isWindowClosed)
             {
-                e.Cancel = true; // Abort immediate close
-                SpanCoderDiagnostics.FireAndForget(PromptAndSaveOnCloseAsync(dirtyDocs), nameof(OnClosing));
-                return;
+                var dirtyDocs = GetDeduplicatedDirtyDocuments();
+                if (dirtyDocs.Count > 0)
+                {
+                    e.Cancel = true; // Abort immediate close
+                    SpanCoderDiagnostics.FireAndForget(PromptAndSaveOnCloseAsync(dirtyDocs), nameof(OnClosing));
+                    return;
+                }
             }
 
             DisconnectCollabSession();
@@ -454,6 +517,7 @@ namespace SpanCoder.Shell
             var fileNames = dirtyDocs.Select(d => System.IO.Path.GetFileName(d.FilePath)).ToList();
             var dialog = new SaveChangesDialog(fileNames);
             await dialog.ShowDialog(this);
+            if (_isWindowClosed) return;
 
             if (dialog.Result == SaveChangesDialog.DialogResult.Save)
             {
@@ -462,7 +526,8 @@ namespace SpanCoder.Shell
                     try
                     {
                         string text = GetDocumentText(doc.Document);
-                        System.IO.File.WriteAllText(doc.FilePath, text);
+                        await AtomicFileWriter.WriteAllTextAsync(doc.FilePath, text, WindowClosingToken);
+                        if (_isWindowClosed) return;
                         doc.IsDirty = false;
                         if (_engine != null)
                         {
@@ -470,6 +535,10 @@ namespace SpanCoder.Shell
                             BinaryMessageSerializer.WriteSaveFile(saveMsg, doc.Id);
                             _engine.Send(saveMsg);
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
                     }
                     catch (Exception ex)
                     {
@@ -488,6 +557,8 @@ namespace SpanCoder.Shell
 
         private void CleanupOnWindowClosing(WindowClosingEventArgs e)
         {
+            _isWindowClosed = true;
+            CancelWindowWork();
 
             SpanCoderDiagnostics.LogInformation("[Shell] Window closing. Cleaning up background processes...");
 
@@ -514,17 +585,90 @@ namespace SpanCoder.Shell
                 }
             }
 
-            // 3. Dispose the Engine Connection (which kills the subprocess)
-            if (_engine is IDisposable disposableEngine)
+            // 3. Unsubscribe engine events and dispose the Engine Connection (which kills the subprocess)
+            var engineToDispose = _engine as IDisposable;
+            DisconnectEngine();
+            if (engineToDispose != null)
             {
                 try
                 {
-                    disposableEngine.Dispose();
+                    engineToDispose.Dispose();
                 }
                 catch (Exception ex)
                 {
                     SpanCoderDiagnostics.LogError($"[Shell] Error disposing engine connection: {ex.Message}");
                 }
+            }
+
+            // 4. Stop UI timers and release canvas/graph resources across all panes
+            DisposeUiResources();
+        }
+
+        internal void DisposeUiResources()
+        {
+            _isWindowClosed = true;
+            CancelWindowWork();
+
+            _gitTimer?.Stop();
+            _ghostTextTimer?.Stop();
+
+            if (_keybindingsChangedHandler != null)
+            {
+                KeybindingsManager.KeybindingsChanged -= _keybindingsChangedHandler;
+                _keybindingsChangedHandler = null;
+            }
+            if (_settingChangedHandler != null)
+            {
+                SettingsManager.SettingChanged -= _settingChangedHandler;
+                _settingChangedHandler = null;
+            }
+
+            foreach (var pane in _editorPanes)
+            {
+                try
+                {
+                    pane.Canvas?.DisposeResources();
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[Shell] Error disposing editor pane canvas: {ex.Message}");
+                }
+            }
+
+            if (_activePane != null)
+            {
+                try
+                {
+                    _canvas?.DisposeResources();
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[Shell] Error disposing active editor canvas: {ex.Message}");
+                }
+            }
+
+            if (_bottomTabControl != null)
+            {
+                foreach (var item in _bottomTabControl.Items)
+                {
+                    if (item is TabItem tab && tab.Content is PerformanceGraphsControl perfGraphs)
+                    {
+                        try
+                        {
+                            perfGraphs.DisposeResources();
+                        }
+                        catch (Exception ex)
+                        {
+                            SpanCoderDiagnostics.LogError($"[Shell] Error disposing performance graphs control: {ex.Message}");
+                        }
+                    }
+                }
+            }
+
+            if (!_windowCtsDisposed)
+            {
+                _windowCtsDisposed = true;
+                _windowCts.Dispose();
             }
         }
 

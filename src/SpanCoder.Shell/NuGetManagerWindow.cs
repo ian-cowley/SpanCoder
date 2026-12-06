@@ -28,13 +28,16 @@ namespace SpanCoder.Shell
         private readonly Window _ownerWindow;
 
         private TabType _currentTab = TabType.Browse;
+        private readonly object _packageListsLock = new();
         private readonly List<PackageItem> _installedTopLevel = new();
         private readonly List<PackageItem> _installedTransitive = new();
         private readonly List<PackageItem> _updatesList = new();
         private readonly List<NuGetApiClient.PackageData> _searchResults = new();
         private CancellationTokenSource? _searchCts;
+        private readonly CancellationTokenSource _windowCts = new();
+        private readonly CancellationToken _windowToken;
         private bool _userSelectedTab;
-        private bool _isClosed;
+        private volatile bool _isClosed;
 
         // UI Controls
         private readonly StackPanel _tabPanel;
@@ -56,7 +59,7 @@ namespace SpanCoder.Shell
         private NuGetApiClient.PackageData? _selectedPackage;
         private Border? _selectedCard;
 
-        private class PackageItem
+        internal class PackageItem
         {
             public string Id { get; set; } = "";
             public string RequestedVersion { get; set; } = "";
@@ -76,6 +79,7 @@ namespace SpanCoder.Shell
             _projectDir = Path.GetDirectoryName(projectPath) ?? "";
             _projectName = Path.GetFileNameWithoutExtension(projectPath);
             _ownerWindow = ownerWindow;
+            _windowToken = _windowCts.Token;
 
             LogHelper.Log($"[NuGetManager] Constructing window for {_projectPath}");
 
@@ -350,6 +354,14 @@ namespace SpanCoder.Shell
         protected override void OnClosed(EventArgs e)
         {
             _isClosed = true;
+            try
+            {
+                _windowCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            _windowCts.Dispose();
             _searchCts?.Cancel();
             _searchCts?.Dispose();
             _searchCts = null;
@@ -456,11 +468,14 @@ namespace SpanCoder.Shell
 
         private async Task LoadAllInstalledPackagesAsync()
         {
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
+
             LogHelper.Log($"[NuGetManager] LoadAllInstalledPackagesAsync started.");
             ShowLoadingIndicator(true);
 
             // Load top level from csproj first (instant)
             LoadInstalledPackagesFromCsproj();
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
             UpdatePackageListUI();
 
             // Run dotnet list to get resolved version + transitive packages
@@ -486,7 +501,36 @@ namespace SpanCoder.Shell
                 process.OutputDataReceived += (s, e) => { if (e.Data != null) outputBuilder.AppendLine(e.Data); };
                 process.Start();
                 process.BeginOutputReadLine();
-                await process.WaitForExitAsync();
+
+                CancellationTokenRegistration cancelReg = default;
+                try
+                {
+                    cancelReg = _windowToken.Register(() =>
+                    {
+                        try
+                        {
+                            if (!process.HasExited)
+                            {
+                                process.Kill(entireProcessTree: true);
+                            }
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                        {
+                        }
+                    });
+                }
+                catch (ObjectDisposedException)
+                {
+                    try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                    return;
+                }
+
+                using (cancelReg)
+                {
+                    await process.WaitForExitAsync(_windowToken);
+                }
+
+                if (_isClosed || _windowToken.IsCancellationRequested) return;
 
                 LogHelper.Log($"[NuGetManager] dotnet list completed. ExitCode={process.ExitCode}");
                 if (process.ExitCode == 0)
@@ -494,10 +538,16 @@ namespace SpanCoder.Shell
                     ParseDotnetListOutput(outputBuilder.ToString());
                 }
             }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
             catch (Exception ex)
             {
                 LogHelper.Log($"[NuGetManager] Error running dotnet list: {ex}");
             }
+
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
 
             ShowLoadingIndicator(false);
             UpdatePackageListUI();
@@ -506,7 +556,18 @@ namespace SpanCoder.Shell
             await CheckForUpdatesAsync();
         }
 
-        private void LoadInstalledPackagesFromCsproj()
+        internal (IReadOnlyList<PackageItem> TopLevel, IReadOnlyList<PackageItem> Transitive, IReadOnlyList<PackageItem> Updates) GetPackageSnapshots()
+        {
+            lock (_packageListsLock)
+            {
+                return (
+                    _installedTopLevel.ToArray(),
+                    _installedTransitive.ToArray(),
+                    _updatesList.ToArray());
+            }
+        }
+
+        internal void LoadInstalledPackagesFromCsproj()
         {
             try
             {
@@ -524,14 +585,15 @@ namespace SpanCoder.Shell
                         Version = x.Attribute("Version")?.Value ?? x.Element("Version")?.Value ?? ""
                     })
                     .Where(x => !string.IsNullOrEmpty(x.Id))
+                    .Select(r => new PackageItem { Id = r.Id, ResolvedVersion = r.Version, RequestedVersion = r.Version, IsTransitive = false })
                     .ToList();
 
                 LogHelper.Log($"[NuGetManager] Found {refs.Count} package references in csproj.");
 
-                _installedTopLevel.Clear();
-                foreach (var r in refs)
+                lock (_packageListsLock)
                 {
-                    _installedTopLevel.Add(new PackageItem { Id = r.Id, ResolvedVersion = r.Version, RequestedVersion = r.Version, IsTransitive = false });
+                    _installedTopLevel.Clear();
+                    _installedTopLevel.AddRange(refs);
                 }
             }
             catch (Exception ex)
@@ -540,7 +602,7 @@ namespace SpanCoder.Shell
             }
         }
 
-        private void ParseDotnetListOutput(string output)
+        internal void ParseDotnetListOutput(string output)
         {
             try
             {
@@ -606,13 +668,16 @@ namespace SpanCoder.Shell
 
                 LogHelper.Log($"[NuGetManager] Parsed from dotnet list: TopLevel={newTopLevel.Count}, Transitive={newTransitive.Count}");
 
-                if (newTopLevel.Count > 0)
+                lock (_packageListsLock)
                 {
-                    _installedTopLevel.Clear();
-                    _installedTopLevel.AddRange(newTopLevel);
+                    if (newTopLevel.Count > 0)
+                    {
+                        _installedTopLevel.Clear();
+                        _installedTopLevel.AddRange(newTopLevel);
+                    }
+                    _installedTransitive.Clear();
+                    _installedTransitive.AddRange(newTransitive);
                 }
-                _installedTransitive.Clear();
-                _installedTransitive.AddRange(newTransitive);
             }
             catch (Exception ex)
             {
@@ -622,12 +687,22 @@ namespace SpanCoder.Shell
 
         private async Task CheckForUpdatesAsync()
         {
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
+
             try
             {
-                LogHelper.Log($"[NuGetManager] CheckForUpdatesAsync started for {_installedTopLevel.Count} packages.");
-                var tasks = _installedTopLevel.Select(async pkg =>
+                PackageItem[] topLevelSnapshot;
+                lock (_packageListsLock)
                 {
+                    topLevelSnapshot = _installedTopLevel.ToArray();
+                }
+
+                LogHelper.Log($"[NuGetManager] CheckForUpdatesAsync started for {topLevelSnapshot.Length} packages.");
+                var tasks = topLevelSnapshot.Select(async pkg =>
+                {
+                    if (_isClosed || _windowToken.IsCancellationRequested) return null;
                     var details = await NuGetApiClient.GetPackageDetailsAsync(pkg.Id);
+                    if (_isClosed || _windowToken.IsCancellationRequested) return null;
                     if (details != null && !string.IsNullOrEmpty(details.Version))
                     {
                         if (IsNewerVersion(pkg.ResolvedVersion, details.Version))
@@ -650,13 +725,20 @@ namespace SpanCoder.Shell
                 }).ToList();
 
                 var results = await Task.WhenAll(tasks);
-                
+
+                if (_isClosed || _windowToken.IsCancellationRequested) return;
+
                 var updates = results.Where(r => r != null).Cast<PackageItem>().ToList();
                 LogHelper.Log($"[NuGetManager] Found {updates.Count} updates.");
 
-                _updatesList.Clear();
-                _updatesList.AddRange(updates);
-                
+                lock (_packageListsLock)
+                {
+                    _updatesList.Clear();
+                    _updatesList.AddRange(updates);
+                }
+
+                if (_isClosed || _windowToken.IsCancellationRequested) return;
+
                 UpdateTabHeadersCount();
                 if (_currentTab == TabType.Updates)
                 {
@@ -671,19 +753,36 @@ namespace SpanCoder.Shell
 
         private void UpdateTabHeadersCount()
         {
+            if (_isClosed) return;
+
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                Dispatcher.UIThread.Post(() => UpdateTabHeadersCount());
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        UpdateTabHeadersCount();
+                    }
+                });
                 return;
             }
-            _updatesBadgeText.Text = _updatesList.Count > 0 ? $"{_updatesList.Count}" : "";
+            var (_, _, updatesSnapshot) = GetPackageSnapshots();
+            _updatesBadgeText.Text = updatesSnapshot.Count > 0 ? $"{updatesSnapshot.Count}" : "";
         }
 
         private void ShowLoadingIndicator(bool show)
         {
+            if (_isClosed) return;
+
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                Dispatcher.UIThread.Post(() => ShowLoadingIndicator(show));
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        ShowLoadingIndicator(show);
+                    }
+                });
                 return;
             }
 
@@ -701,25 +800,35 @@ namespace SpanCoder.Shell
             }
         }
 
-        private void UpdatePackageListUI()
+        internal void UpdatePackageListUI()
         {
+            if (_isClosed) return;
+
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                Dispatcher.UIThread.Post(() => UpdatePackageListUI());
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        UpdatePackageListUI();
+                    }
+                });
                 return;
             }
 
+            var (installedTopLevel, installedTransitive, updatesList) = GetPackageSnapshots();
             _packageListPanel.Children.Clear();
 
             if (_currentTab == TabType.Browse)
             {
-                if (_searchResults.Count == 0)
+                var searchSnapshot = _searchResults.ToArray();
+                if (searchSnapshot.Length == 0)
                 {
                     _packageListPanel.Children.Add(new TextBlock { Text = "No packages found.", Foreground = Brushes.Gray, FontSize = 12 });
                     return;
                 }
 
-                foreach (var pkg in _searchResults)
+                foreach (var pkg in searchSnapshot)
                 {
                     var card = CreatePackageCard(pkg.Id, pkg.Version, "", pkg.Description, string.Join(", ", pkg.Authors), pkg.IconUrl, false, false);
                     _packageListPanel.Children.Add(card);
@@ -727,43 +836,43 @@ namespace SpanCoder.Shell
             }
             else if (_currentTab == TabType.Installed)
             {
-                if (_installedTopLevel.Count == 0 && _installedTransitive.Count == 0)
+                if (installedTopLevel.Count == 0 && installedTransitive.Count == 0)
                 {
                     _packageListPanel.Children.Add(new TextBlock { Text = "No packages installed in this project.", Foreground = Brushes.Gray, FontSize = 12 });
                     return;
                 }
 
                 // Group 1: Top-level Packages
-                if (_installedTopLevel.Count > 0)
+                if (installedTopLevel.Count > 0)
                 {
                     _packageListPanel.Children.Add(new TextBlock
                     {
-                        Text = $"Top-level packages ({_installedTopLevel.Count})",
+                        Text = $"Top-level packages ({installedTopLevel.Count})",
                         Foreground = Brushes.Gray,
                         FontWeight = FontWeight.Bold,
                         FontSize = 11,
                         Margin = new Thickness(0, 5, 0, 2)
                     });
-                    foreach (var pkg in _installedTopLevel)
+                    foreach (var pkg in installedTopLevel)
                     {
-                        var hasUpdate = _updatesList.Any(u => u.Id.Equals(pkg.Id, StringComparison.OrdinalIgnoreCase));
+                        var hasUpdate = updatesList.Any(u => u.Id.Equals(pkg.Id, StringComparison.OrdinalIgnoreCase));
                         var card = CreatePackageCard(pkg.Id, pkg.ResolvedVersion, "", pkg.Description, pkg.Authors, pkg.IconUrl, false, hasUpdate);
                         _packageListPanel.Children.Add(card);
                     }
                 }
 
                 // Group 2: Transitive Packages
-                if (_installedTransitive.Count > 0)
+                if (installedTransitive.Count > 0)
                 {
                     _packageListPanel.Children.Add(new TextBlock
                     {
-                        Text = $"Transitive packages ({_installedTransitive.Count})",
+                        Text = $"Transitive packages ({installedTransitive.Count})",
                         Foreground = Brushes.Gray,
                         FontWeight = FontWeight.Bold,
                         FontSize = 11,
                         Margin = new Thickness(0, 15, 0, 2)
                     });
-                    foreach (var pkg in _installedTransitive)
+                    foreach (var pkg in installedTransitive)
                     {
                         var card = CreatePackageCard(pkg.Id, pkg.ResolvedVersion, "", "", "", "", true, false);
                         _packageListPanel.Children.Add(card);
@@ -772,13 +881,13 @@ namespace SpanCoder.Shell
             }
             else if (_currentTab == TabType.Updates)
             {
-                if (_updatesList.Count == 0)
+                if (updatesList.Count == 0)
                 {
                     _packageListPanel.Children.Add(new TextBlock { Text = "All packages are up-to-date.", Foreground = Brushes.Gray, FontSize = 12 });
                     return;
                 }
 
-                foreach (var pkg in _updatesList)
+                foreach (var pkg in updatesList)
                 {
                     var card = CreatePackageCard(pkg.Id, pkg.ResolvedVersion, pkg.LatestVersion, pkg.Description, pkg.Authors, pkg.IconUrl, false, true);
                     _packageListPanel.Children.Add(card);
@@ -972,12 +1081,19 @@ namespace SpanCoder.Shell
                 {
                     try
                     {
+                        if (_isClosed || _windowToken.IsCancellationRequested) return;
                         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                        var bytes = await client.GetByteArrayAsync(iconUrl);
+                        var bytes = await client.GetByteArrayAsync(iconUrl, _windowToken);
+                        if (_isClosed || _windowToken.IsCancellationRequested) return;
                         using var ms = new MemoryStream(bytes);
                         var bitmap = new Avalonia.Media.Imaging.Bitmap(ms);
                         Dispatcher.UIThread.Post(() =>
                         {
+                            if (_isClosed)
+                            {
+                                bitmap.Dispose();
+                                return;
+                            }
                             border.Child = new Image
                             {
                                 Source = bitmap,
@@ -1029,6 +1145,7 @@ namespace SpanCoder.Shell
             _detailsContainer.Children.Add(loadingText);
 
             var details = await NuGetApiClient.GetPackageDetailsAsync(packageId);
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
             _detailsContainer.Children.Remove(loadingText);
 
             if (details == null)
@@ -1227,31 +1344,47 @@ namespace SpanCoder.Shell
                 process.Start();
                 process.BeginOutputReadLine();
 
-                await process.WaitForExitAsync();
+                await process.WaitForExitAsync(_windowToken);
+                if (_isClosed || _windowToken.IsCancellationRequested) return;
 
                 string fullOutput = outputBuilder.ToString();
                 if (process.ExitCode == 0)
                 {
                     Dispatcher.UIThread.Post(() =>
                     {
-                        OutputDialog.Show(this, "Success", $"{statusMessage} Succeeded.\n\n{fullOutput}");
+                        if (!_isClosed)
+                        {
+                            OutputDialog.Show(this, "Success", $"{statusMessage} Succeeded.\n\n{fullOutput}");
+                        }
                     });
                 }
                 else
                 {
                     Dispatcher.UIThread.Post(() =>
                     {
-                        OutputDialog.Show(this, "Failed", $"{statusMessage} Failed with exit code {process.ExitCode}.\n\n{fullOutput}");
+                        if (!_isClosed)
+                        {
+                            OutputDialog.Show(this, "Failed", $"{statusMessage} Failed with exit code {process.ExitCode}.\n\n{fullOutput}");
+                        }
                     });
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch (Exception ex)
             {
                 Dispatcher.UIThread.Post(() =>
                 {
-                    OutputDialog.Show(this, "Error", $"Error executing package command: {ex.Message}");
+                    if (!_isClosed)
+                    {
+                        OutputDialog.Show(this, "Error", $"Error executing package command: {ex.Message}");
+                    }
                 });
             }
+
+            if (_isClosed || _windowToken.IsCancellationRequested) return;
 
             // Reload all packages
             await LoadAllInstalledPackagesAsync();
@@ -1261,9 +1394,17 @@ namespace SpanCoder.Shell
 
         private void ShowBusyOverlay(bool show, string message)
         {
+            if (_isClosed) return;
+
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                Dispatcher.UIThread.Post(() => ShowBusyOverlay(show, message));
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        ShowBusyOverlay(show, message);
+                    }
+                });
                 return;
             }
 

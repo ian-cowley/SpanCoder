@@ -1460,7 +1460,7 @@ namespace SpanCoder.Shell
             UpdateStatusBar();
             UpdateEncodingAndLanguageStatus();
             UpdateEditMenuState();
-            StartGitMonitoring();
+            InitializeGitMonitoring();
             StartLocalAiMonitoring();
         }
 

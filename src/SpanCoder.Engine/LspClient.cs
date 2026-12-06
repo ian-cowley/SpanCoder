@@ -32,11 +32,16 @@ namespace SpanCoder.Engine
 
     public class LspClient : IDisposable
     {
+        private static readonly ConcurrentDictionary<string, bool> _commandOnPathCache = new(
+            OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
         private Process? _process;
         private readonly string _workspacePath;
         private readonly Action<string, DiagnosticItem[]> _onDiagnostics;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly object _writeLock = new object();
+        private readonly object _lifecycleLock = new object();
+        private volatile bool _disposed;
         private int _nextRequestId = 1;
         private int _initializeRequestId;
         private int _textDocumentSyncKind = 1; // 1 = Full, 2 = Incremental
@@ -56,6 +61,21 @@ namespace SpanCoder.Engine
             }
         }
 
+        public async Task<bool> GetSupportsIncrementalSyncAsync(CancellationToken cancellationToken = default)
+        {
+            if (!_initializedTcs.Task.IsCompleted)
+            {
+                try
+                {
+                    await _initializedTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(250), cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                }
+            }
+            return Volatile.Read(ref _textDocumentSyncKind) == 2;
+        }
+
         private void Log(string message)
         {
             SpanCoder.Contracts.LogHelper.Log($"[LspClient] {message}");
@@ -70,11 +90,20 @@ namespace SpanCoder.Engine
 
         public static bool IsCommandOnPath(string cmd)
         {
+            if (string.IsNullOrWhiteSpace(cmd))
+                return false;
+
+            return _commandOnPathCache.GetOrAdd(cmd, ProbeCommandOnPath);
+        }
+
+        private static bool ProbeCommandOnPath(string cmd)
+        {
             var isWindows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
             var psi = new ProcessStartInfo
             {
                 FileName = isWindows ? "where" : "which",
                 RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
@@ -83,7 +112,11 @@ namespace SpanCoder.Engine
             {
                 using var p = Process.Start(psi);
                 if (p == null) return false;
-                p.WaitForExit(1000);
+                if (!p.WaitForExit(1000))
+                {
+                    try { p.Kill(entireProcessTree: true); } catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException) { }
+                    return false;
+                }
                 return p.ExitCode == 0;
             }
             catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
@@ -141,13 +174,24 @@ namespace SpanCoder.Engine
 
             try
             {
-                _process = Process.Start(psi);
-                if (_process == null) throw new IOException("Failed to start LSP subprocess.");
+                Process? startedProcess;
+                lock (_lifecycleLock)
+                {
+                    if (_disposed || _cts.IsCancellationRequested)
+                    {
+                        _initializedTcs.TrySetResult(false);
+                        return;
+                    }
 
-                Log($"LSP process started with PID {_process.Id}");
+                    startedProcess = Process.Start(psi);
+                    if (startedProcess == null) throw new IOException("Failed to start LSP subprocess.");
+                    _process = startedProcess;
+                }
 
-                Task.Run(() => ReadLoop(_process.StandardOutput.BaseStream));
-                Task.Run(() => ReadErrorLoop(_process.StandardError));
+                Log($"LSP process started with PID {startedProcess.Id}");
+
+                Task.Run(() => ReadLoop(startedProcess.StandardOutput.BaseStream));
+                Task.Run(() => ReadErrorLoop(startedProcess.StandardError));
 
                 int initId = Interlocked.Increment(ref _nextRequestId);
                 _initializeRequestId = initId;
@@ -733,7 +777,7 @@ namespace SpanCoder.Engine
 
         private void SendRawSpan(ReadOnlySpan<byte> jsonBytes)
         {
-            if (_process == null || _process.HasExited) return;
+            if (_disposed || _cts.IsCancellationRequested) return;
 
             string headers = $"Content-Length: {jsonBytes.Length}\r\n\r\n";
             byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
@@ -742,16 +786,20 @@ namespace SpanCoder.Engine
             {
                 lock (_writeLock)
                 {
+                    if (_disposed || _cts.IsCancellationRequested || _process == null || _process.HasExited) return;
                     var stdin = _process.StandardInput.BaseStream;
                     stdin.Write(headerBytes, 0, headerBytes.Length);
                     stdin.Write(jsonBytes);
                     stdin.Flush();
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
             {
-                Log($"SendRaw error: {ex.ToString()}");
-                SpanCoderDiagnostics.LogError($"[LspClient] Error writing to LSP server: {ex.Message}", ex);
+                if (!_disposed && !_cts.IsCancellationRequested)
+                {
+                    Log($"SendRaw error: {ex.ToString()}");
+                    SpanCoderDiagnostics.LogError($"[LspClient] Error writing to LSP server: {ex.Message}", ex);
+                }
             }
         }
 
@@ -760,7 +808,7 @@ namespace SpanCoder.Engine
             byte[] headerLineBuffer = new byte[1024];
             try
             {
-                while (!_cts.Token.IsCancellationRequested)
+                while (!_disposed && !_cts.IsCancellationRequested)
                 {
                     int lineLen = ReadLineBytes(stream, headerLineBuffer);
                     if (lineLen <= 0)
@@ -799,7 +847,7 @@ namespace SpanCoder.Engine
             catch (Exception ex)
             {
                 Log($"ReadLoop error: {ex.ToString()}");
-                if (!_cts.Token.IsCancellationRequested)
+                if (!_disposed && !_cts.IsCancellationRequested)
                 {
                     SpanCoderDiagnostics.LogError($"[LspClient] Error reading from LSP server: {ex.Message}", ex);
                 }
@@ -909,7 +957,7 @@ namespace SpanCoder.Engine
         {
             try
             {
-                while (!_cts.Token.IsCancellationRequested)
+                while (!_disposed && !_cts.IsCancellationRequested)
                 {
                     string? line = reader.ReadLine();
                     if (line == null) break;
@@ -927,20 +975,48 @@ namespace SpanCoder.Engine
 
         public void Dispose()
         {
-            _cts.Cancel();
+            if (_disposed) return;
+            _disposed = true;
+
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
             _initializedTcs.TrySetResult(false);
-            try
+
+            foreach (var key in _pendingRequests.Keys)
             {
-                if (_process != null && !_process.HasExited)
+                if (_pendingRequests.TryRemove(key, out var tcs))
                 {
-                    _process.Kill();
+                    tcs.TrySetCanceled();
                 }
             }
-            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+
+            lock (_lifecycleLock)
             {
-                SpanCoderDiagnostics.LogDebug($"[LspClient] Process kill during dispose: {ex.Message}");
+                if (_process != null)
+                {
+                    try
+                    {
+                        if (!_process.HasExited)
+                        {
+                            _process.Kill(entireProcessTree: true);
+                        }
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException or PlatformNotSupportedException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[LspClient] Process kill during dispose: {ex.Message}");
+                    }
+                    try
+                    {
+                        _process.Dispose();
+                    }
+                    catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or ObjectDisposedException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[LspClient] Process dispose skipped: {ex.Message}");
+                    }
+                    _process = null;
+                }
             }
-            _process?.Dispose();
+
+            try { _cts.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
 }

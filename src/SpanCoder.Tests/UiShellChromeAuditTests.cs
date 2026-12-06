@@ -66,11 +66,16 @@ namespace SpanCoder.Tests
 
         private static void CloseWindowCleanly(ShellWindow window)
         {
+            foreach (var dirty in window.GetDeduplicatedDirtyDocuments())
+            {
+                dirty.IsDirty = false;
+            }
             foreach (var owned in window.OwnedWindows.ToList())
             {
                 owned.Close();
             }
             window.Close();
+            window.DisposeUiResources();
             Dispatcher.UIThread.RunJobs();
         }
 

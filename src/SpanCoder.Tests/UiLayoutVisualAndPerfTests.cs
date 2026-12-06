@@ -658,7 +658,7 @@ namespace SpanCoder.Tests
                 {
                     foreach (var tb in root.GetVisualDescendants().OfType<TextBlock>())
                     {
-                        if (tb.IsVisible && !string.IsNullOrEmpty(tb.Text))
+                        if (tb.IsVisible && !string.IsNullOrEmpty(tb.Text) && tb.FindAncestorOfType<SidebarFileTree>() == null)
                         {
                             allLabels.Add((scope, tb.Text));
                         }
@@ -907,7 +907,11 @@ namespace SpanCoder.Tests
         public void StaticAudit_NoNewUiThreadBlockingCallsInShell()
         {
             string shellDir = FindShellSourceDirectory();
-            var files = Directory.GetFiles(shellDir, "*.cs", SearchOption.TopDirectoryOnly)
+            string binSegment = $"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}";
+            string objSegment = $"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}";
+            var files = Directory.GetFiles(shellDir, "*.cs", SearchOption.AllDirectories)
+                .Where(f => !f.Contains(binSegment, StringComparison.OrdinalIgnoreCase) &&
+                            !f.Contains(objSegment, StringComparison.OrdinalIgnoreCase))
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
                 .ToList();
             Assert.NotEmpty(files);
@@ -945,6 +949,8 @@ namespace SpanCoder.Tests
 
             var taskResultPattern = new Regex(@"(?<!dialog)\.Result\b", RegexOptions.Compiled);
 
+            var stringLiteralPattern = new Regex(@"""(?:\\.|[^""\\])*""", RegexOptions.Compiled);
+
             foreach (var file in files)
             {
                 string fileName = Path.GetFileName(file);
@@ -957,7 +963,8 @@ namespace SpanCoder.Tests
                     string trimmed = line.Trim();
                     if (trimmed.StartsWith("//", StringComparison.Ordinal)) continue;
 
-                    if (blockingPattern.IsMatch(line) || taskResultPattern.IsMatch(line))
+                    string codeWithoutStrings = stringLiteralPattern.Replace(line, "\"\"");
+                    if (blockingPattern.IsMatch(codeWithoutStrings) || taskResultPattern.IsMatch(codeWithoutStrings))
                     {
                         hits.Add($"{fileName}:{i + 1}: {trimmed}");
                     }

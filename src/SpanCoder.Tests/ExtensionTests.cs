@@ -12,6 +12,7 @@ using SpanCoder.Shell;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Threading;
 
 namespace SpanCoder.Tests
 {
@@ -300,30 +301,39 @@ namespace SpanCoder.Tests
         [AvaloniaFact]
         public void TestInlayHintsAndCodeLensStorage()
         {
-            var canvas = new TextEditorCanvas();
-            
-            var hints = new System.Collections.Generic.List<InlayHintItem>
+            TextEditorCanvas? canvas = null;
+            try
             {
-                new InlayHintItem(12, "param1:"),
-                new InlayHintItem(25, "param2:")
-            };
-            canvas.SetInlayHints(hints);
+                canvas = new TextEditorCanvas();
 
-            var codeLens = new System.Collections.Generic.Dictionary<int, string>
+                var hints = new System.Collections.Generic.List<InlayHintItem>
+                {
+                    new InlayHintItem(12, "param1:"),
+                    new InlayHintItem(25, "param2:")
+                };
+                canvas.SetInlayHints(hints);
+
+                var codeLens = new System.Collections.Generic.Dictionary<int, string>
+                {
+                    { 5, "3 references" },
+                    { 15, "1 reference" }
+                };
+                canvas.SetCodeLens(codeLens);
+
+                var lineCoverage = new System.Collections.Generic.Dictionary<int, bool>
+                {
+                    { 10, true },
+                    { 11, false }
+                };
+                canvas.SetLineCoverage(lineCoverage);
+
+                Assert.NotNull(canvas);
+            }
+            finally
             {
-                { 5, "3 references" },
-                { 15, "1 reference" }
-            };
-            canvas.SetCodeLens(codeLens);
-
-            var lineCoverage = new System.Collections.Generic.Dictionary<int, bool>
-            {
-                { 10, true },
-                { 11, false }
-            };
-            canvas.SetLineCoverage(lineCoverage);
-
-            Assert.NotNull(canvas);
+                canvas?.DisposeResources();
+                Dispatcher.UIThread.RunJobs();
+            }
         }
 
         [Fact]

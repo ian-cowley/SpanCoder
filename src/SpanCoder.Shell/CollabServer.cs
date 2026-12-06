@@ -14,21 +14,122 @@ using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
-    public class CollabServer
+    public class CollabServer : IDisposable
     {
         public const int MaxConcurrentClients = 64;
         private const int MaxHandshakeBytes = 8192;
-        private const int MaxWebSocketMessageBytes = 4 * 1024 * 1024;
+        public const int MaxWebSocketMessageBytes = 4 * 1024 * 1024;
         private const int MaxCrdtPositionLength = 64;
         private const int MaxCrdtClientIdLength = 64;
+
+        private sealed class ClientConnection
+        {
+            public WebSocket Socket { get; }
+            public SemaphoreSlim SendLock { get; } = new(1, 1);
+            private int _refCount = 1; // Initial owner: RunWebSocketSessionAsync
+
+            public ClientConnection(WebSocket socket)
+            {
+                Socket = socket;
+            }
+
+            public bool TryAddRef()
+            {
+                while (true)
+                {
+                    int current = Volatile.Read(ref _refCount);
+                    if (current <= 0)
+                    {
+                        return false;
+                    }
+                    if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            public void ReleaseRef()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                {
+                    SendLock.Dispose();
+                }
+            }
+
+            public async Task SendTextAsync(ArraySegment<byte> segment, CancellationToken cancellationToken)
+            {
+                if (!TryAddRef())
+                {
+                    return;
+                }
+                try
+                {
+                    await SendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        if (Socket.State == WebSocketState.Open)
+                        {
+                            await Socket.SendAsync(segment, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        SendLock.Release();
+                    }
+                }
+                finally
+                {
+                    ReleaseRef();
+                }
+            }
+
+            public async Task CloseDuringStopAsync()
+            {
+                if (!TryAddRef())
+                {
+                    return;
+                }
+                try
+                {
+                    await SendLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        if (Socket.State == WebSocketState.Open || Socket.State == WebSocketState.CloseReceived)
+                        {
+                            using var stopCloseCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                            await Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", stopCloseCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        SendLock.Release();
+                    }
+                }
+                catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[CollabServer] Client close during shutdown: {ex.Message}");
+                }
+                finally
+                {
+                    Socket.Dispose();
+                    ReleaseRef();
+                }
+            }
+        }
+
         private readonly TcpListener _listener;
-        private readonly ConcurrentDictionary<string, WebSocket> _clients = new();
+        private readonly ConcurrentDictionary<string, ClientConnection> _clients = new();
         private readonly ConcurrentDictionary<string, string> _claimedCrdtClientIds = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _clientGate = new(MaxConcurrentClients, MaxConcurrentClients);
         private readonly CancellationTokenSource _cts = new();
+        private readonly CancellationToken _stopToken;
         private readonly CrdtDocument _crdtDoc;
         private readonly int _port;
         private readonly byte[] _authTokenHash;
+        private int _activeHandlers;
+        private int _disposed;
+        private int _primitivesDisposed;
         private bool _isRunning;
 
         public CrdtDocument Document => _crdtDoc;
@@ -43,47 +144,50 @@ namespace SpanCoder.Shell
             _authTokenHash = SHA256.HashData(Encoding.UTF8.GetBytes(AuthToken));
             _listener = new TcpListener(bindAddress ?? IPAddress.Loopback, port);
             _crdtDoc = new CrdtDocument("host_" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            _stopToken = _cts.Token;
         }
 
         public void Start()
         {
             _isRunning = true;
             _listener.Start();
-            Task.Run(AcceptLoop);
+            Interlocked.Increment(ref _activeHandlers);
+            _ = Task.Run(AcceptLoop);
             SpanCoderDiagnostics.LogInformation($"[CollabServer] Started listening on port {_port}...");
         }
 
         public void Stop()
         {
             _isRunning = false;
-            _cts.Cancel();
+            try
+            {
+                if (Volatile.Read(ref _primitivesDisposed) == 0)
+                {
+                    _cts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
             _listener.Stop();
-            var clients = _clients.Values;
-            var snapshot = new List<WebSocket>(clients);
+            var snapshot = new List<ClientConnection>(_clients.Values);
             _clients.Clear();
 
             if (snapshot.Count > 0)
             {
+                Interlocked.Increment(ref _activeHandlers);
                 _ = Task.Run(async () =>
                 {
-                    foreach (var client in snapshot)
+                    try
                     {
-                        try
+                        foreach (var conn in snapshot)
                         {
-                            if (client.State == WebSocketState.Open || client.State == WebSocketState.CloseReceived)
-                            {
-                                using var stopCloseCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                                await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", stopCloseCts.Token).ConfigureAwait(false);
-                            }
+                            await conn.CloseDuringStopAsync().ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
-                        {
-                            SpanCoderDiagnostics.LogDebug($"[CollabServer] Client close during shutdown: {ex.Message}");
-                        }
-                        finally
-                        {
-                            client.Dispose();
-                        }
+                    }
+                    finally
+                    {
+                        OnBackgroundHandlerCompleted();
                     }
                 });
             }
@@ -91,39 +195,77 @@ namespace SpanCoder.Shell
             SpanCoderDiagnostics.LogInformation("[CollabServer] Stopped.");
         }
 
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Stop();
+            TryDisposePrimitives();
+        }
+
+        private void OnBackgroundHandlerCompleted()
+        {
+            if (Interlocked.Decrement(ref _activeHandlers) == 0)
+            {
+                TryDisposePrimitives();
+            }
+        }
+
+        private void TryDisposePrimitives()
+        {
+            if (Volatile.Read(ref _disposed) != 0 &&
+                Volatile.Read(ref _activeHandlers) == 0 &&
+                Interlocked.Exchange(ref _primitivesDisposed, 1) == 0)
+            {
+                _cts.Dispose();
+                _clientGate.Dispose();
+            }
+        }
+
         private async Task AcceptLoop()
         {
-            while (_isRunning && !_cts.Token.IsCancellationRequested)
+            try
             {
-                try
+                while (_isRunning && !_stopToken.IsCancellationRequested)
                 {
-                    var client = await _listener.AcceptTcpClientAsync(_cts.Token);
-                    if (!_clientGate.Wait(0))
+                    try
                     {
-                        SpanCoderDiagnostics.LogWarning($"[CollabServer] Max concurrent clients ({MaxConcurrentClients}) reached; rejecting connection.");
-                        client.Close();
-                        continue;
+                        var client = await _listener.AcceptTcpClientAsync(_stopToken);
+                        if (!_clientGate.Wait(0))
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Max concurrent clients ({MaxConcurrentClients}) reached; rejecting connection.");
+                            client.Close();
+                            continue;
+                        }
+                        Interlocked.Increment(ref _activeHandlers);
+                        _ = Task.Run(() => HandleTcpClient(client));
                     }
-                    _ = Task.Run(() => HandleTcpClient(client));
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
+                    catch (SocketException ex) when (!_isRunning)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[CollabServer] Listener stopped: {ex.Message}");
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        SpanCoderDiagnostics.LogError($"[CollabServer] Accept loop error: {ex.Message}", ex);
+                        break;
+                    }
                 }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (SocketException ex) when (!_isRunning)
-                {
-                    SpanCoderDiagnostics.LogDebug($"[CollabServer] Listener stopped: {ex.Message}");
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    SpanCoderDiagnostics.LogError($"[CollabServer] Accept loop error: {ex.Message}", ex);
-                    break;
-                }
+            }
+            finally
+            {
+                OnBackgroundHandlerCompleted();
             }
         }
 
@@ -139,9 +281,7 @@ namespace SpanCoder.Shell
         private async Task HandleTcpClient(TcpClient client)
         {
             string clientId = Guid.NewGuid().ToString("N").Substring(0, 8);
-            string? boundCrdtClientId = null;
             using var stream = client.GetStream();
-            bool upgraded = false;
 
             try
             {
@@ -150,7 +290,7 @@ namespace SpanCoder.Shell
                 int totalRead = 0;
                 int headerEndIndex = -1;
 
-                using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+                using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken))
                 {
                     handshakeCts.CancelAfter(TimeSpan.FromSeconds(5));
                     while (totalRead < buffer.Length)
@@ -222,14 +362,45 @@ namespace SpanCoder.Shell
                     await stream.FlushAsync(handshakeCts.Token);
                 }
 
-                // 2. Upgrade stream to WebSocket
+                // 2. Upgrade stream to WebSocket and run session
                 using WebSocket webSocket = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(30));
-                _clients[clientId] = webSocket;
-                upgraded = true;
+                await RunWebSocketSessionAsync(webSocket, clientId);
+            }
+            catch (OperationCanceledException)
+            {
+                SpanCoderDiagnostics.LogDebug($"[CollabServer] Client '{clientId}' handshake canceled.");
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogError($"[CollabServer] Exception handling client '{clientId}': {ex.Message}");
+            }
+            finally
+            {
+                client.Close();
+                try { _clientGate.Release(); }
+                catch (ObjectDisposedException) { }
+                OnBackgroundHandlerCompleted();
+            }
+        }
+
+        internal async Task RunWebSocketSessionAsync(WebSocket webSocket, string? customClientId = null)
+        {
+            string clientId = string.IsNullOrWhiteSpace(customClientId)
+                ? Guid.NewGuid().ToString("N").Substring(0, 8)
+                : customClientId;
+            string? boundCrdtClientId = null;
+            ClientConnection? clientConn = null;
+            bool registered = false;
+
+            try
+            {
+                clientConn = new ClientConnection(webSocket);
+                _clients[clientId] = clientConn;
+                registered = true;
 
                 SpanCoderDiagnostics.LogInformation($"[CollabServer] Client '{clientId}' connected.");
 
-                // 3. Send Sync State to new client
+                // Send Sync State to new client
                 var syncState = new CollabSyncState
                 {
                     Nodes = _crdtDoc.GetState()
@@ -240,19 +411,19 @@ namespace SpanCoder.Shell
                     Data = JsonSerializer.Serialize(syncState, CollabJsonContext.Default.CollabSyncState)
                 };
                 byte[] syncBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(syncPayload, CollabJsonContext.Default.CollabPayload));
-                await webSocket.SendAsync(new ArraySegment<byte>(syncBytes), WebSocketMessageType.Text, true, _cts.Token);
+                await clientConn.SendTextAsync(new ArraySegment<byte>(syncBytes), _stopToken);
 
-                // 4. Run incoming message loop for this client with multi-frame reassembly
+                // Run incoming message loop for this client with multi-frame reassembly
                 byte[] receiveBuffer = new byte[65536];
                 using var messageBuffer = new MemoryStream();
-                while (webSocket.State == WebSocketState.Open && !_cts.Token.IsCancellationRequested)
+                while (webSocket.State == WebSocketState.Open && !_stopToken.IsCancellationRequested)
                 {
-                    var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), _cts.Token);
+                    var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), _stopToken);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         if (webSocket.State == WebSocketState.CloseReceived)
                         {
-                            using var ackCloseCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            using var ackCloseCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
                             ackCloseCts.CancelAfter(TimeSpan.FromSeconds(2));
                             await webSocket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", ackCloseCts.Token);
                         }
@@ -264,7 +435,7 @@ namespace SpanCoder.Shell
                         if (messageBuffer.Length + result.Count > MaxWebSocketMessageBytes)
                         {
                             SpanCoderDiagnostics.LogWarning($"[CollabServer] Client '{clientId}' exceeded max message size ({MaxWebSocketMessageBytes} bytes). Closing.");
-                            using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                            using var closeCts = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
                             closeCts.CancelAfter(TimeSpan.FromSeconds(2));
                             try
                             {
@@ -303,18 +474,16 @@ namespace SpanCoder.Shell
             finally
             {
                 _clients.TryRemove(clientId, out _);
+                clientConn?.ReleaseRef();
                 if (boundCrdtClientId != null &&
                     _claimedCrdtClientIds.TryGetValue(boundCrdtClientId, out string? owner) &&
                     owner == clientId)
                 {
                     _claimedCrdtClientIds.TryRemove(boundCrdtClientId, out _);
                 }
-                client.Close();
-                try { _clientGate.Release(); }
-                catch (ObjectDisposedException) { }
                 SpanCoderDiagnostics.LogInformation($"[CollabServer] Client '{clientId}' disconnected.");
 
-                if (upgraded)
+                if (registered && !_stopToken.IsCancellationRequested)
                 {
                     var removeCursor = new CollabCursorMessage
                     {
@@ -366,6 +535,34 @@ namespace SpanCoder.Shell
         private static bool IsValidCrdtClientId(string? clientId) =>
             !string.IsNullOrWhiteSpace(clientId) && clientId.Length <= MaxCrdtClientIdLength;
 
+        private bool TryAuthorizeCrdtClientId(
+            string senderId,
+            string crdtClientId,
+            string? boundCrdtClientId,
+            Action<string> bindClientId,
+            string operationName)
+        {
+            if (boundCrdtClientId == null)
+            {
+                if (!_claimedCrdtClientIds.TryAdd(crdtClientId, senderId) &&
+                    (!_claimedCrdtClientIds.TryGetValue(crdtClientId, out string? existingOwner) || existingOwner != senderId))
+                {
+                    SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped spoofed CRDT {operationName} ClientId '{crdtClientId}' from '{senderId}'.");
+                    return false;
+                }
+                bindClientId(crdtClientId);
+                return true;
+            }
+
+            if (!string.Equals(boundCrdtClientId, crdtClientId, StringComparison.Ordinal))
+            {
+                SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped mismatched CRDT {operationName} ClientId '{crdtClientId}' from '{senderId}'.");
+                return false;
+            }
+
+            return true;
+        }
+
         private async Task ProcessClientMessage(
             string senderId,
             CollabPayload payload,
@@ -386,19 +583,8 @@ namespace SpanCoder.Shell
                             return;
                         }
 
-                        if (boundCrdtClientId == null)
+                        if (!TryAuthorizeCrdtClientId(senderId, msg.ClientId, boundCrdtClientId, bindClientId, "Insert"))
                         {
-                            if (!_claimedCrdtClientIds.TryAdd(msg.ClientId, senderId) &&
-                                (!_claimedCrdtClientIds.TryGetValue(msg.ClientId, out string? existingOwner) || existingOwner != senderId))
-                            {
-                                SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped spoofed CRDT ClientId '{msg.ClientId}' from '{senderId}'.");
-                                return;
-                            }
-                            bindClientId(msg.ClientId);
-                        }
-                        else if (!string.Equals(boundCrdtClientId, msg.ClientId, StringComparison.Ordinal))
-                        {
-                            SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped mismatched CRDT ClientId '{msg.ClientId}' from '{senderId}'.");
                             return;
                         }
 
@@ -415,6 +601,11 @@ namespace SpanCoder.Shell
                             !IsValidCrdtClientId(msg.ClientId))
                         {
                             SpanCoderDiagnostics.LogWarning($"[CollabServer] Dropped invalid CRDT Delete from '{senderId}'.");
+                            return;
+                        }
+
+                        if (!TryAuthorizeCrdtClientId(senderId, msg.ClientId, boundCrdtClientId, bindClientId, "Delete"))
+                        {
                             return;
                         }
 
@@ -439,16 +630,21 @@ namespace SpanCoder.Shell
 
         private async Task BroadcastAsync(string senderId, CollabPayload payload)
         {
+            if (_stopToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             byte[] messageBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, CollabJsonContext.Default.CollabPayload));
             var segment = new ArraySegment<byte>(messageBytes);
 
             foreach (var kvp in _clients)
             {
-                if (kvp.Key != senderId && kvp.Value.State == WebSocketState.Open)
+                if (kvp.Key != senderId && kvp.Value.Socket.State == WebSocketState.Open)
                 {
                     try
                     {
-                        await kvp.Value.SendAsync(segment, WebSocketMessageType.Text, true, _cts.Token);
+                        await kvp.Value.SendTextAsync(segment, _stopToken);
                     }
                     catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
                     {

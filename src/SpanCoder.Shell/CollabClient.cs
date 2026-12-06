@@ -11,12 +11,19 @@ namespace SpanCoder.Shell
 {
     public class CollabClient : IDisposable
     {
+        public const int MaxWebSocketMessageBytes = 4 * 1024 * 1024;
+
         private WebSocket? _webSocket;
-        private CancellationTokenSource _cts = new();
+        private CancellationTokenSource? _cts;
+        private readonly SemaphoreSlim _sendLock = new(1, 1);
+        private readonly object _crdtLock = new();
         private CrdtDocument? _crdtDoc;
         private readonly string _username;
         private readonly string _clientId;
-        private bool _isConnected;
+        private volatile bool _isConnected;
+        private int _activeTasks;
+        private int _disposed;
+        private int _sendLockDisposed;
 
         public CrdtDocument? CrdtDocument => _crdtDoc;
         public string ClientId => _clientId;
@@ -37,41 +44,118 @@ namespace SpanCoder.Shell
 
         public async Task ConnectAsync(string ipAddress, int port, string? authToken = null)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(CollabClient));
+            }
+
+            Disconnect();
+
             var ws = new ClientWebSocket();
             if (!string.IsNullOrWhiteSpace(authToken))
             {
                 ws.Options.SetRequestHeader("Authorization", $"Bearer {authToken}");
             }
-            _crdtDoc = new CrdtDocument(_clientId);
-            _cts = new CancellationTokenSource();
 
+            var connectCts = new CancellationTokenSource();
             var uri = new Uri($"ws://{ipAddress}:{port}/collab/");
             SpanCoderDiagnostics.LogInformation($"[CollabClient] Connecting to {uri}...");
-            await ws.ConnectAsync(uri, _cts.Token);
+            try
+            {
+                await ws.ConnectAsync(uri, connectCts.Token);
+            }
+            catch
+            {
+                connectCts.Dispose();
+                ws.Dispose();
+                throw;
+            }
+
+            AttachConnectedWebSocket(ws, connectCts);
+            SpanCoderDiagnostics.LogInformation("[CollabClient] Connected successfully.");
+        }
+
+        internal void AttachConnectedWebSocket(WebSocket ws, CancellationTokenSource? existingCts = null)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                existingCts?.Dispose();
+                throw new ObjectDisposedException(nameof(CollabClient));
+            }
+
+            Disconnect();
+
+            lock (_crdtLock)
+            {
+                _crdtDoc = new CrdtDocument(_clientId);
+            }
+
+            var cts = existingCts ?? new CancellationTokenSource();
+            var previousCts = Interlocked.Exchange(ref _cts, cts);
+            if (previousCts != null)
+            {
+                try { previousCts.Cancel(); } catch (ObjectDisposedException) { }
+                previousCts.Dispose();
+            }
+
             _webSocket = ws;
             _isConnected = true;
-            SpanCoderDiagnostics.LogInformation("[CollabClient] Connected successfully.");
 
             // Start listening for incoming server messages
-            _ = Task.Run(ReadLoop);
+            Interlocked.Increment(ref _activeTasks);
+            _ = Task.Run(() => RunReadLoopAsync(ws, cts, trackTask: true, disposeCtsOnExit: true));
         }
 
         public void Disconnect()
         {
             _isConnected = false;
-            _cts.Cancel();
-            var ws = _webSocket;
-            _webSocket = null;
+            var cts = Interlocked.Exchange(ref _cts, null);
+            if (cts != null)
+            {
+                try { cts.Cancel(); }
+                catch (ObjectDisposedException) { }
+                if (Volatile.Read(ref _activeTasks) == 0)
+                {
+                    cts.Dispose();
+                }
+            }
+
+            var ws = Interlocked.Exchange(ref _webSocket, null);
             if (ws != null)
             {
+                Interlocked.Increment(ref _activeTasks);
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                        bool lockAcquired = false;
+                        try
                         {
-                            using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", closeCts.Token).ConfigureAwait(false);
+                            if (Volatile.Read(ref _sendLockDisposed) == 0)
+                            {
+                                await _sendLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                                lockAcquired = true;
+                            }
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                            {
+                                using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", closeCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        finally
+                        {
+                            if (lockAcquired)
+                            {
+                                try { _sendLock.Release(); }
+                                catch (ObjectDisposedException) { }
+                            }
                         }
                     }
                     catch (Exception ex) when (ex is WebSocketException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)
@@ -81,6 +165,7 @@ namespace SpanCoder.Shell
                     finally
                     {
                         ws.Dispose();
+                        OnBackgroundTaskCompleted();
                     }
                 });
             }
@@ -88,10 +173,14 @@ namespace SpanCoder.Shell
 
         public async Task SendInsertAsync(int visibleOffset, char val)
         {
-            if (!_isConnected || _webSocket == null || _crdtDoc == null) return;
+            if (!_isConnected || _webSocket == null) return;
 
             CrdtNodeState node;
-            node = _crdtDoc.LocalInsert(visibleOffset, val);
+            lock (_crdtLock)
+            {
+                if (_crdtDoc == null) return;
+                node = _crdtDoc.LocalInsert(visibleOffset, val);
+            }
 
             var insertMsg = new CollabInsertMessage
             {
@@ -112,10 +201,14 @@ namespace SpanCoder.Shell
 
         public async Task SendDeleteAsync(int visibleOffset)
         {
-            if (!_isConnected || _webSocket == null || _crdtDoc == null) return;
+            if (!_isConnected || _webSocket == null) return;
 
             CrdtNodeState? node;
-            node = _crdtDoc.LocalDelete(visibleOffset);
+            lock (_crdtLock)
+            {
+                if (_crdtDoc == null) return;
+                node = _crdtDoc.LocalDelete(visibleOffset);
+            }
             if (node == null) return;
 
             var deleteMsg = new CollabDeleteMessage
@@ -160,72 +253,189 @@ namespace SpanCoder.Shell
 
         private async Task SendPayloadAsync(CollabPayload payload)
         {
-            if (_webSocket == null || _webSocket.State != WebSocketState.Open) return;
+            var ws = _webSocket;
+            var cts = _cts;
+            if (!_isConnected || ws == null || cts == null || Volatile.Read(ref _disposed) != 0) return;
 
+            CancellationToken token;
             try
             {
-                string json = JsonSerializer.Serialize(payload, CollabJsonContext.Default.CollabPayload);
-                byte[] bytes = Encoding.UTF8.GetBytes(json);
-                await _webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+                token = cts.Token;
             }
-            catch (Exception ex)
+            catch (ObjectDisposedException)
             {
-                SpanCoderDiagnostics.LogError($"[CollabClient] Error sending message: {ex.Message}");
+                return;
             }
-        }
 
-        private async Task ReadLoop()
-        {
-            byte[] buffer = new byte[65536];
-            using var ms = new MemoryStream();
-
-            while (_isConnected && _webSocket != null && _webSocket.State == WebSocketState.Open && !_cts.Token.IsCancellationRequested)
+            Interlocked.Increment(ref _activeTasks);
+            try
             {
+                bool lockAcquired = false;
                 try
                 {
-                    var result = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token);
-                    if (result.MessageType == WebSocketMessageType.Close)
+                    await _sendLock.WaitAsync(token).ConfigureAwait(false);
+                    lockAcquired = true;
+
+                    if (!_isConnected || !ReferenceEquals(ws, _webSocket) || ws.State != WebSocketState.Open || token.IsCancellationRequested)
                     {
-                        break;
+                        return;
                     }
 
-                    if (result.MessageType == WebSocketMessageType.Text || result.MessageType == WebSocketMessageType.Binary)
-                    {
-                        ms.Write(buffer, 0, result.Count);
-
-                        if (result.EndOfMessage)
-                        {
-                            ms.Position = 0;
-                            CollabPayload? payload = null;
-
-                            if (ms.TryGetBuffer(out var segment))
-                            {
-                                payload = JsonSerializer.Deserialize(segment.AsSpan(), CollabJsonContext.Default.CollabPayload);
-                            }
-                            else
-                            {
-                                payload = JsonSerializer.Deserialize(ms.ToArray(), CollabJsonContext.Default.CollabPayload);
-                            }
-
-                            if (payload != null)
-                            {
-                                ProcessServerPayload(payload);
-                            }
-
-                            ms.SetLength(0); // Clear for next message
-                        }
-                    }
+                    string json = JsonSerializer.Serialize(payload, CollabJsonContext.Default.CollabPayload);
+                    byte[] bytes = Encoding.UTF8.GetBytes(json);
+                    await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[CollabClient] Send canceled/disposed: {ex.Message}");
                 }
                 catch (Exception ex)
                 {
-                    if (_isConnected)
+                    SpanCoderDiagnostics.LogError($"[CollabClient] Error sending message: {ex.Message}");
+                }
+                finally
+                {
+                    if (lockAcquired)
                     {
-                        SpanCoderDiagnostics.LogError($"[CollabClient] Read loop exception: {ex.Message}");
+                        try { _sendLock.Release(); }
+                        catch (ObjectDisposedException) { }
                     }
-                    break;
                 }
             }
-            _isConnected = false;
+            finally
+            {
+                OnBackgroundTaskCompleted();
+            }
+        }
+
+        private Task ReadLoop()
+        {
+            var ws = _webSocket;
+            if (ws == null)
+            {
+                return Task.CompletedTask;
+            }
+
+            var existingCts = _cts;
+            var cts = existingCts ?? new CancellationTokenSource();
+            return RunReadLoopAsync(ws, cts, trackTask: false, disposeCtsOnExit: existingCts == null);
+        }
+
+        private async Task RunReadLoopAsync(WebSocket ws, CancellationTokenSource cts, bool trackTask, bool disposeCtsOnExit)
+        {
+            byte[] buffer = new byte[65536];
+            using var ms = new System.IO.MemoryStream();
+
+            try
+            {
+                CancellationToken token;
+                try
+                {
+                    token = cts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                while (_isConnected && ReferenceEquals(ws, _webSocket) && ws.State == WebSocketState.Open && !token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), token).ConfigureAwait(false);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            break;
+                        }
+
+                        if (result.MessageType == WebSocketMessageType.Text || result.MessageType == WebSocketMessageType.Binary)
+                        {
+                            if (result.Count < 0 || result.Count > buffer.Length)
+                            {
+                                break;
+                            }
+
+                            if (ms.Length + result.Count > MaxWebSocketMessageBytes)
+                            {
+                                SpanCoderDiagnostics.LogWarning($"[CollabClient] Incoming message exceeded max size ({MaxWebSocketMessageBytes} bytes). Closing connection.");
+                                ms.SetLength(0);
+                                _isConnected = false;
+                                try
+                                {
+                                    bool lockAcquired = false;
+                                    try
+                                    {
+                                        await _sendLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                                        lockAcquired = true;
+                                        if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                                        {
+                                            using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                                            await ws.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Message too large", closeCts.Token).ConfigureAwait(false);
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (lockAcquired)
+                                        {
+                                            try { _sendLock.Release(); }
+                                            catch (ObjectDisposedException) { }
+                                        }
+                                    }
+                                }
+                                catch (Exception ex) when (ex is WebSocketException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)
+                                {
+                                    SpanCoderDiagnostics.LogDebug($"[CollabClient] Oversized message close completed/timed out: {ex.Message}");
+                                }
+                                break;
+                            }
+
+                            ms.Write(buffer, 0, result.Count);
+
+                            if (result.EndOfMessage)
+                            {
+                                ms.Position = 0;
+                                CollabPayload? payload = null;
+
+                                if (ms.TryGetBuffer(out var segment))
+                                {
+                                    payload = JsonSerializer.Deserialize(segment.AsSpan(), CollabJsonContext.Default.CollabPayload);
+                                }
+                                else
+                                {
+                                    payload = JsonSerializer.Deserialize(ms.ToArray(), CollabJsonContext.Default.CollabPayload);
+                                }
+
+                                if (payload != null)
+                                {
+                                    ProcessServerPayload(payload);
+                                }
+
+                                ms.SetLength(0); // Clear for next message
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_isConnected)
+                        {
+                            SpanCoderDiagnostics.LogError($"[CollabClient] Read loop exception: {ex.Message}");
+                        }
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _isConnected = false;
+                if (disposeCtsOnExit)
+                {
+                    cts.Dispose();
+                }
+                if (trackTask)
+                {
+                    OnBackgroundTaskCompleted();
+                }
+            }
         }
 
         private void ProcessServerPayload(CollabPayload payload)
@@ -239,8 +449,13 @@ namespace SpanCoder.Shell
                         var syncState = JsonSerializer.Deserialize(payload.Data, CollabJsonContext.Default.CollabSyncState);
                         if (syncState != null)
                         {
-                            _crdtDoc.InitializeFromState(syncState.Nodes);
-                            string text = _crdtDoc.GetText();
+                            string text;
+                            lock (_crdtLock)
+                            {
+                                if (_crdtDoc == null) return;
+                                _crdtDoc.InitializeFromState(syncState.Nodes);
+                                text = _crdtDoc.GetText();
+                            }
                             SyncReceived?.Invoke(text);
                         }
                         break;
@@ -250,14 +465,18 @@ namespace SpanCoder.Shell
                         var msg = JsonSerializer.Deserialize(payload.Data, CollabJsonContext.Default.CollabInsertMessage);
                         if (msg != null)
                         {
-                            bool inserted = _crdtDoc.ApplyRemoteInsert(msg);
-                            if (inserted)
+                            int visibleOffset = -1;
+                            lock (_crdtLock)
                             {
-                                int visibleOffset = _crdtDoc.GetVisibleOffsetOf(msg.Position, msg.ClientId);
-                                if (visibleOffset >= 0)
+                                if (_crdtDoc == null) return;
+                                if (_crdtDoc.ApplyRemoteInsert(msg))
                                 {
-                                    RemoteInsertReceived?.Invoke(visibleOffset, msg.Value);
+                                    visibleOffset = _crdtDoc.GetVisibleOffsetOf(msg.Position, msg.ClientId);
                                 }
+                            }
+                            if (visibleOffset >= 0)
+                            {
+                                RemoteInsertReceived?.Invoke(visibleOffset, msg.Value);
                             }
                         }
                         break;
@@ -267,9 +486,17 @@ namespace SpanCoder.Shell
                         var msg = JsonSerializer.Deserialize(payload.Data, CollabJsonContext.Default.CollabDeleteMessage);
                         if (msg != null)
                         {
-                            int visibleOffset = _crdtDoc.GetVisibleOffsetOf(msg.Position, msg.ClientId);
-                            bool deleted = _crdtDoc.ApplyRemoteDelete(msg);
-                            if (deleted && visibleOffset >= 0)
+                            int visibleOffset = -1;
+                            lock (_crdtLock)
+                            {
+                                if (_crdtDoc == null) return;
+                                visibleOffset = _crdtDoc.GetVisibleOffsetOf(msg.Position, msg.ClientId);
+                                if (!_crdtDoc.ApplyRemoteDelete(msg))
+                                {
+                                    visibleOffset = -1;
+                                }
+                            }
+                            if (visibleOffset >= 0)
                             {
                                 RemoteDeleteReceived?.Invoke(visibleOffset);
                             }
@@ -303,9 +530,33 @@ namespace SpanCoder.Shell
             return $"#{r:X2}{g:X2}{b:X2}";
         }
 
+        private void OnBackgroundTaskCompleted()
+        {
+            if (Interlocked.Decrement(ref _activeTasks) == 0)
+            {
+                TryDisposeSendLock();
+            }
+        }
+
+        private void TryDisposeSendLock()
+        {
+            if (Volatile.Read(ref _disposed) != 0 &&
+                Volatile.Read(ref _activeTasks) == 0 &&
+                Interlocked.Exchange(ref _sendLockDisposed, 1) == 0)
+            {
+                _sendLock.Dispose();
+            }
+        }
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             Disconnect();
+            TryDisposeSendLock();
         }
     }
 }

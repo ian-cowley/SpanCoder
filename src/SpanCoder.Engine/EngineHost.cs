@@ -14,10 +14,15 @@ namespace SpanCoder.Engine
     {
         private readonly Channel<byte[]> _inputChannel;
         private readonly ConcurrentDictionary<int, Document> _documents;
+        private readonly ConcurrentQueue<Action> _workerActions = new();
+        private const byte InternalWorkerActionMessageType = 250;
         private readonly Thread _workerThread;
         private readonly CancellationTokenSource _cts;
         private int _nextDocumentId = 1;
-        private readonly ConcurrentDictionary<string, LspClient> _lspClients = new();
+        private readonly ConcurrentDictionary<string, LspClient> _lspClients = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, LspExtensionSlot> _lspSlots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _lspLifecycleLock = new();
+        private volatile bool _stopped;
         private DapClient? _dapClient;
         private readonly AiAgentCoordinator _aiCoordinator;
 
@@ -66,12 +71,16 @@ namespace SpanCoder.Engine
 
         public void Stop()
         {
+            _stopped = true;
             _cts.Cancel();
-            _inputChannel.Writer.Complete();
+            _inputChannel.Writer.TryComplete();
             if ((_workerThread.ThreadState & System.Threading.ThreadState.Unstarted) == 0)
             {
                 _workerThread.Join(2000);
             }
+
+            StopLspSlots();
+
             _dapClient?.Dispose();
             _dapClient = null;
             foreach (var client in _lspClients.Values)
@@ -136,6 +145,10 @@ namespace SpanCoder.Engine
                     HandleLoadFile(message);
                     break;
 
+                case MessageTypes.CloseDocument:
+                    HandleCloseDocument(header);
+                    break;
+
                 case MessageTypes.SaveFile:
                     HandleSaveFile(header);
                     break;
@@ -189,6 +202,36 @@ namespace SpanCoder.Engine
                         _aiCoordinator.HandleToolApproval(approvalJson);
                         break;
                     }
+
+                case InternalWorkerActionMessageType:
+                    {
+                        while (_workerActions.TryDequeue(out var action))
+                        {
+                            action();
+                        }
+                        break;
+                    }
+            }
+        }
+
+        private void EnqueueWorkerAction(Action action)
+        {
+            if (_stopped || _cts.IsCancellationRequested)
+                return;
+
+            _workerActions.Enqueue(action);
+            byte[] wakeFrame = new byte[BinaryMessageSerializer.HeaderSize];
+            BinaryMessageSerializer.WriteHeader(wakeFrame, InternalWorkerActionMessageType, wakeFrame.Length, 0, 0);
+            _inputChannel.Writer.TryWrite(wakeFrame);
+        }
+
+        private void HandleCloseDocument(MessageHeader header)
+        {
+            int docId = header.DocumentId;
+            if (_documents.TryRemove(docId, out var doc))
+            {
+                doc.Dispose();
+                Log($"ProcessMessage CloseDocument: Closed and disposed docId={docId}");
             }
         }
 
@@ -205,14 +248,14 @@ namespace SpanCoder.Engine
             _documents[docId] = doc;
             Log($"ProcessMessage LoadFile: Created Document docId={docId}, filePath={filePath}, length={initialText.Length}");
 
-            // Emit DocumentChanged response (added docId, offset=0, addedLength=initialText.Length, deletedLength=0)
-            byte[] responseBuffer = new byte[BinaryMessageSerializer.HeaderSize + 8 + initialText.Length * 2];
-            BinaryMessageSerializer.WriteDocumentChanged(responseBuffer, docId, 0, initialText.Length, 0, initialText.Span);
+            // Emit LoadFileResponse (explicit file load frame; distinct from incremental DocumentChanged)
+            byte[] responseBuffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + initialText.Length * sizeof(char)];
+            BinaryMessageSerializer.WriteLoadFileResponse(responseBuffer, docId, initialText.Span);
             MessageReceived?.Invoke(responseBuffer);
 
-            // Notify LSP Client
-            Log($"ProcessMessage LoadFile: Notifying LSP client (NotifyDidOpen)...");
-            GetOrCreateLspClient(filePath).NotifyDidOpen(filePath, initialText.ToString());
+            // Queue LSP startup + didOpen off EngineHost.Worker so file loads never stall
+            Log($"ProcessMessage LoadFile: Queueing async LSP didOpen for {filePath}...");
+            EnqueueLspDidOpen(filePath, initialText.ToString());
         }
 
         private void HandleSaveFile(MessageHeader header)
@@ -309,20 +352,9 @@ namespace SpanCoder.Engine
                 BinaryMessageSerializer.WriteDocumentChanged(responseBuffer, docId, offset, text.Length, 0, text);
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client (incremental when supported)
-                var lspClient = GetOrCreateLspClient(doc.FilePath);
-                if (lspClient.SupportsIncrementalSync)
-                {
-                    var changes = new[]
-                    {
-                        new LspContentChange(startLine, startChar, startLine, startChar, text.ToString())
-                    };
-                    lspClient.NotifyDidChangeIncremental(doc.FilePath, changes);
-                }
-                else
-                {
-                    NotifyLspFullDocumentPooled(lspClient, doc);
-                }
+                // Queue LSP notification off EngineHost.Worker
+                var change = new LspContentChange(startLine, startChar, startLine, startChar, text.ToString());
+                EnqueueLspDidChange(doc, new[] { change });
             }
         }
 
@@ -340,20 +372,9 @@ namespace SpanCoder.Engine
                 BinaryMessageSerializer.WriteDocumentChanged(responseBuffer, docId, offset, 0, length, ReadOnlySpan<char>.Empty);
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client (incremental when supported)
-                var lspClient = GetOrCreateLspClient(doc.FilePath);
-                if (lspClient.SupportsIncrementalSync)
-                {
-                    var changes = new[]
-                    {
-                        new LspContentChange(startLine, startChar, endLine, endChar, "")
-                    };
-                    lspClient.NotifyDidChangeIncremental(doc.FilePath, changes);
-                }
-                else
-                {
-                    NotifyLspFullDocumentPooled(lspClient, doc);
-                }
+                // Queue LSP notification off EngineHost.Worker
+                var change = new LspContentChange(startLine, startChar, endLine, endChar, "");
+                EnqueueLspDidChange(doc, new[] { change });
             }
         }
 
@@ -403,16 +424,8 @@ namespace SpanCoder.Engine
                 LogHelper.Log($"[EngineHost] BatchEditRequest: sending BatchEditResponse ({responseBuffer.Length} bytes), doc afterLength={doc.Length}");
                 MessageReceived?.Invoke(responseBuffer);
 
-                // Notify LSP Client (incremental when supported)
-                var lspClient = GetOrCreateLspClient(doc.FilePath);
-                if (lspClient.SupportsIncrementalSync)
-                {
-                    lspClient.NotifyDidChangeIncremental(doc.FilePath, lspChanges);
-                }
-                else
-                {
-                    NotifyLspFullDocumentPooled(lspClient, doc);
-                }
+                // Queue LSP notification off EngineHost.Worker
+                EnqueueLspDidChange(doc, lspChanges);
             }
         }
 

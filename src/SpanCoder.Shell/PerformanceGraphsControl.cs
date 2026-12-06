@@ -41,7 +41,6 @@ namespace SpanCoder.Shell
                 Interval = TimeSpan.FromSeconds(1)
             };
             _timer.Tick += Timer_Tick;
-            _timer.Start();
 
             // Set initial CPU times
             try
@@ -73,6 +72,8 @@ namespace SpanCoder.Shell
             _timer.Stop();
         }
 
+        internal void DisposeResources() => Dispose();
+
         public void Dispose()
         {
             if (_isDisposed) return;
@@ -83,6 +84,7 @@ namespace SpanCoder.Shell
 
         private void Timer_Tick(object? sender, EventArgs e)
         {
+            if (_isDisposed) return;
             try
             {
                 var proc = Process.GetCurrentProcess();

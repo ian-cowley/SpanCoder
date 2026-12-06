@@ -6,6 +6,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Glacier.Grep;
@@ -69,7 +70,13 @@ namespace SpanCoder.Shell
             CancelPendingNavigation();
         }
 
-        private void CancelPendingNavigation()
+        protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
+        {
+            base.OnDetachedFromLogicalTree(e);
+            CancelPendingNavigation();
+        }
+
+        internal void CancelPendingNavigation()
         {
             _pendingNavCleanup?.Invoke();
             _pendingNavCleanup = null;
@@ -116,6 +123,7 @@ namespace SpanCoder.Shell
 
             EventHandler<AvaloniaPropertyChangedEventArgs>? handler = null;
             DispatcherTimer? timeoutTimer = null;
+            EventHandler? timeoutHandler = null;
 
             void Cleanup()
             {
@@ -124,7 +132,16 @@ namespace SpanCoder.Shell
                     canvas.PropertyChanged -= handler;
                     handler = null;
                 }
-                timeoutTimer?.Stop();
+                if (timeoutTimer != null)
+                {
+                    if (timeoutHandler != null)
+                    {
+                        timeoutTimer.Tick -= timeoutHandler;
+                        timeoutHandler = null;
+                    }
+                    timeoutTimer.Stop();
+                    timeoutTimer = null;
+                }
                 if (_pendingNavCleanup == Cleanup)
                 {
                     _pendingNavCleanup = null;
@@ -162,7 +179,8 @@ namespace SpanCoder.Shell
             _pendingNavCleanup = Cleanup;
             canvas.PropertyChanged += handler;
             timeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
-            timeoutTimer.Tick += (_, _) => Cleanup();
+            timeoutHandler = (_, _) => Cleanup();
+            timeoutTimer.Tick += timeoutHandler;
             timeoutTimer.Start();
         }
 

@@ -9,7 +9,11 @@ namespace SpanCoder.Extensions.Languages
 {
     internal class Program
     {
+        internal const int MaxIpcFrameBytes = 64 * 1024 * 1024;
         private static readonly System.Threading.SemaphoreSlim _writeLock = new(1, 1);
+
+        internal static bool IsValidFrameLength(int length) =>
+            length >= BinaryMessageSerializer.HeaderSize && length <= MaxIpcFrameBytes;
 
         internal static async Task Main(string[] args)
         {
@@ -64,17 +68,18 @@ namespace SpanCoder.Extensions.Languages
                 int len = BinaryMessageSerializer.WriteRegisterExtension(buffer, token, jsonBytes);
 
                 SpanCoderDiagnostics.LogInformation("[LanguagesPlugin] Registering extension...");
-                await SendMessageAsync(stream, buffer, len);
+                await SendMessageAsync(stream, buffer, len, cancellationToken);
 
                 // Start Read Loop
                 byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
                 while (client.Connected && !cancellationToken.IsCancellationRequested)
                 {
-                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length);
+                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, cancellationToken);
                     if (readBytes <= 0) break;
 
-                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header))
+                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header) || !IsValidFrameLength(header.Length))
                     {
+                        SpanCoderDiagnostics.LogWarning($"[LanguagesPlugin] Rejected invalid frame length: {header.Length}");
                         break;
                     }
 
@@ -82,7 +87,8 @@ namespace SpanCoder.Extensions.Languages
                     Array.Copy(headerBuffer, 0, payload, 0, headerBuffer.Length);
                     if (header.Length > headerBuffer.Length)
                     {
-                        await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length);
+                        int bodyBytes = await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length, cancellationToken);
+                        if (bodyBytes < header.Length - headerBuffer.Length) break;
                     }
 
                     if (header.Type == MessageTypes.ExecuteExtensionCommand || header.Type == MessageTypes.ExecuteExtensionCommandWithContext)
@@ -108,12 +114,15 @@ namespace SpanCoder.Extensions.Languages
                             {
                                 try
                                 {
-                                    await UpdateStatusBarAsync(stream, "languages-status", "Cargo: Building...", "Cargo build is executing");
+                                    await UpdateStatusBarAsync(stream, "languages-status", "Cargo: Building...", "Cargo build is executing", "", cancellationToken);
                                     var result = await RunCargoBuildAsync(activeFilePath);
                                     string text = result.Success ? "Cargo: Build Success" : "Cargo: Build Failed";
                                     string tooltip = result.Output;
                                     if (tooltip.Length > 500) tooltip = tooltip.Substring(0, 500) + "...";
-                                    await UpdateStatusBarAsync(stream, "languages-status", text, tooltip);
+                                    await UpdateStatusBarAsync(stream, "languages-status", text, tooltip, "", cancellationToken);
+                                }
+                                catch (OperationCanceledException)
+                                {
                                 }
                                 catch (Exception ex)
                                 {
@@ -129,6 +138,9 @@ namespace SpanCoder.Extensions.Languages
                         SpanCoderDiagnostics.LogInformation($"[LanguagesPlugin] Setting changed: {settingId} = {value}");
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -179,22 +191,26 @@ namespace SpanCoder.Extensions.Languages
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "cargo",
-                    Arguments = "build",
                     WorkingDirectory = workingDir,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                psi.ArgumentList.Add("build");
 
                 using (var proc = System.Diagnostics.Process.Start(psi))
                 {
                     if (proc != null)
                     {
-                        string stdout = await proc.StandardOutput.ReadToEndAsync();
-                        string stderr = await proc.StandardError.ReadToEndAsync();
+                        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                        var stderrTask = proc.StandardError.ReadToEndAsync();
+                        await Task.WhenAll(stdoutTask, stderrTask);
 
                         await proc.WaitForExitAsync();
+
+                        string stdout = await stdoutTask;
+                        string stderr = await stderrTask;
 
                         string combined = string.IsNullOrEmpty(stderr) ? stdout : $"{stdout}\nStderr:\n{stderr}";
                         if (string.IsNullOrEmpty(combined))
@@ -214,13 +230,13 @@ namespace SpanCoder.Extensions.Languages
             return (false, "Failed to start Cargo process.");
         }
 
-        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length)
+        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length, System.Threading.CancellationToken cancellationToken = default)
         {
-            await _writeLock.WaitAsync();
+            await _writeLock.WaitAsync(cancellationToken);
             try
             {
-                await stream.WriteAsync(buffer, 0, length);
-                await stream.FlushAsync();
+                await stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
             }
             finally
             {
@@ -228,19 +244,19 @@ namespace SpanCoder.Extensions.Languages
             }
         }
 
-        private static async Task UpdateStatusBarAsync(NetworkStream stream, string itemId, string text, string tooltip = "", string commandId = "")
+        private static async Task UpdateStatusBarAsync(NetworkStream stream, string itemId, string text, string tooltip = "", string commandId = "", System.Threading.CancellationToken cancellationToken = default)
         {
             byte[] temp = new byte[BinaryMessageSerializer.HeaderSize + 16 + (itemId.Length + text.Length + tooltip.Length + commandId.Length) * sizeof(char)];
             int len = BinaryMessageSerializer.WriteUpdateExtensionStatusBarItem(temp, itemId, text, tooltip, commandId);
-            await SendMessageAsync(stream, temp, len);
+            await SendMessageAsync(stream, temp, len, cancellationToken);
         }
 
-        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count)
+        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken = default)
         {
             int totalRead = 0;
             while (totalRead < count)
             {
-                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead));
+                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead), cancellationToken);
                 if (read <= 0) return totalRead;
                 totalRead += read;
             }

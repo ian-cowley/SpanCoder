@@ -328,7 +328,12 @@ namespace SpanCoder.Shell
 
             for (int v = startVisibleIndex; v <= endVisibleIndex; v++)
             {
-                int i = _visibleLines.Count > 0 ? _visibleLines[v] : v;
+                int i = (_visibleLines.Count > 0 && v < _visibleLines.Count) ? _visibleLines[v] : v;
+                if (!TryGetLineRangeSafe(doc, i, out long lineStartOffset, out long lineEndOffset))
+                {
+                    continue;
+                }
+
                 float yOffset = (float)((v * LineHeight) - ScrollY);
 
                 if (DebugActiveLine == i + 1)
@@ -336,14 +341,14 @@ namespace SpanCoder.Shell
                     FillRect(canvas, gutterWidth, yOffset, width - gutterWidth, (float)LineHeight, new GPaint(new GRgba32(255, 255, 0, 40)));
                 }
 
-                var lineSpan = doc.GetLine(i, out _, out var rented);
+                char[]? rented = null;
+                try
+                {
+                    var lineSpan = doc.GetLine(i, out _, out rented);
 
-                int renderLen = lineSpan.Length;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
-
-                long lineStartOffset = doc.GetLineStart(i);
-                long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
+                    int renderLen = lineSpan.Length;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
 
                 for (int matchIdx = 0; matchIdx < _searchMatches.Count; matchIdx++)
                 {
@@ -465,16 +470,19 @@ namespace SpanCoder.Shell
                         }
                     }
                 }
-
-                if (rented != null)
+                }
+                finally
                 {
-                    ArrayPool<char>.Shared.Return(rented);
+                    if (rented != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rented);
+                    }
                 }
             }
 
             if (_caretVisible)
             {
-                int caretVisibleIndex = _docToVisualLine.Length > CaretLine ? _docToVisualLine[CaretLine] : CaretLine;
+                int caretVisibleIndex = GetVisualLineIndexSafe(CaretLine);
                 if (caretVisibleIndex >= startVisibleIndex && caretVisibleIndex <= endVisibleIndex)
                 {
                     float caretX = (float)(gutterWidth + 10 + (CaretCol * CharWidth) - ScrollX);
@@ -491,7 +499,7 @@ namespace SpanCoder.Shell
 
                 foreach (var extra in _extraCarets)
                 {
-                    int extraVisibleIndex = _docToVisualLine.Length > extra.Line ? _docToVisualLine[extra.Line] : extra.Line;
+                    int extraVisibleIndex = GetVisualLineIndexSafe(extra.Line);
                     if (extraVisibleIndex >= startVisibleIndex && extraVisibleIndex <= endVisibleIndex)
                     {
                         float caretX = (float)(gutterWidth + 10 + (extra.Col * CharWidth) - ScrollX);
@@ -519,7 +527,8 @@ namespace SpanCoder.Shell
                 var foldPaint = new GPaint(new GRgba32(0x85, 0x85, 0x85, 255), PaintStyle.Stroke, 1.2f);
                 for (int v = startVisibleIndex; v <= endVisibleIndex; v++)
                 {
-                    int docLineIdx = _visibleLines.Count > 0 ? _visibleLines[v] : v;
+                    int docLineIdx = (_visibleLines.Count > 0 && v < _visibleLines.Count) ? _visibleLines[v] : v;
+                    if (docLineIdx < 0 || docLineIdx >= doc.GetLineCount()) continue;
                     int lineNum = docLineIdx + 1;
                     float rowTop = (float)((v * LineHeight) - ScrollY);
 
@@ -643,20 +652,28 @@ namespace SpanCoder.Shell
 
             for (int v = startVisibleIndex; v <= endVisibleIndex; v++)
             {
-                int i = _visibleLines.Count > 0 ? _visibleLines[v] : v;
+                int i = (_visibleLines.Count > 0 && v < _visibleLines.Count) ? _visibleLines[v] : v;
+                if (!TryGetLineRangeSafe(doc!, i, out long lineStartOffset, out long lineEndOffset))
+                {
+                    continue;
+                }
+
                 double yOffset = (v * LineHeight) - ScrollY;
                 if (DebugActiveLine == i + 1)
                 {
                     context.FillRectangle(new SolidColorBrush(Color.FromArgb(40, 255, 255, 0)), new Rect(gutterWidth, yOffset, Bounds.Width - gutterWidth, LineHeight));
                 }
 
-                var lineSpan = doc!.GetLine(i, out _, out var rented);
+                char[]? rented = null;
+                try
+                {
+                    var lineSpan = doc!.GetLine(i, out _, out rented);
 
-                int renderLen = lineSpan.Length;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
-                if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
+                    int renderLen = lineSpan.Length;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
+                    if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
 
-                if (_codeLensItems.TryGetValue(i + 1, out var lensText))
+                    if (_codeLensItems.TryGetValue(i + 1, out var lensText))
                 {
                     int indentSpaces = 0;
                     while (indentSpaces < lineSpan.Length && char.IsWhiteSpace(lineSpan[indentSpaces]))
@@ -711,8 +728,6 @@ namespace SpanCoder.Shell
                 for (int matchIdx = 0; matchIdx < _searchMatches.Count; matchIdx++)
                 {
                     var match = _searchMatches[matchIdx];
-                    long lineStartOffset = doc.GetLineStart(i);
-                    long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
                     if (lineStartOffset < match.End && lineEndOffset > match.Start)
                     {
                         int selStartInLine = Math.Max((int)lineStartOffset, match.Start) - (int)lineStartOffset;
@@ -740,8 +755,6 @@ namespace SpanCoder.Shell
                 int maxOffset = Math.Max(_selectionStartOffset, _selectionEndOffset);
                 if (minOffset != -1 && maxOffset != -1 && minOffset != maxOffset)
                 {
-                    long lineStartOffset = doc.GetLineStart(i);
-                    long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
                     if (lineStartOffset < maxOffset && lineEndOffset > minOffset)
                     {
                         int selStartInLine = Math.Max((int)lineStartOffset, minOffset) - (int)lineStartOffset;
@@ -772,8 +785,6 @@ namespace SpanCoder.Shell
                     int rMax = Math.Max(remote.SelectionStartOffset, remote.SelectionEndOffset);
                     if (rMin != -1 && rMax != -1 && rMin != rMax)
                     {
-                        long lineStartOffset = doc.GetLineStart(i);
-                        long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
                         if (lineStartOffset < rMax && lineEndOffset > rMin)
                         {
                             int selStartInLine = Math.Max((int)lineStartOffset, rMin) - (int)lineStartOffset;
@@ -854,8 +865,8 @@ namespace SpanCoder.Shell
                     context.DrawText(formatted, new Point(gutterWidth + 10 - ScrollX, yOffset));
                 }
 
-                long lineStart = doc!.GetLineStart(i);
-                long lineEnd = (i + 1 < lineCount) ? doc!.GetLineStart(i + 1) : doc!.Length;
+                long lineStart = lineStartOffset;
+                long lineEnd = lineEndOffset;
 
                 var lineDiags = new List<DiagnosticItem>();
                 foreach (var diag in _diagnostics)
@@ -965,10 +976,13 @@ namespace SpanCoder.Shell
                         DrawSquiggle(context, startX, endX, y, brush);
                     }
                 }
-
-                if (rented != null)
+                }
+                finally
                 {
-                    ArrayPool<char>.Shared.Return(rented);
+                    if (rented != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rented);
+                    }
                 }
             }
 
@@ -976,7 +990,7 @@ namespace SpanCoder.Shell
             {
                 var pen = new Pen(Brushes.LightGray, CaretThickness);
                 var blockBrush = new SolidColorBrush(Color.FromArgb(120, 211, 211, 211));
-                int caretVisibleIndex = _docToVisualLine.Length > CaretLine ? _docToVisualLine[CaretLine] : CaretLine;
+                int caretVisibleIndex = GetVisualLineIndexSafe(CaretLine);
                 if (caretVisibleIndex >= startVisibleIndex && caretVisibleIndex <= endVisibleIndex)
                 {
                     double caretX = gutterWidth + 10 + (CaretCol * CharWidth) - ScrollX;
@@ -992,7 +1006,7 @@ namespace SpanCoder.Shell
                 }
                 foreach (var extra in _extraCarets)
                 {
-                    int extraVisibleIndex = _docToVisualLine.Length > extra.Line ? _docToVisualLine[extra.Line] : extra.Line;
+                    int extraVisibleIndex = GetVisualLineIndexSafe(extra.Line);
                     if (extraVisibleIndex >= startVisibleIndex && extraVisibleIndex <= endVisibleIndex)
                     {
                         double caretX = gutterWidth + 10 + (extra.Col * CharWidth) - ScrollX;
@@ -1011,7 +1025,7 @@ namespace SpanCoder.Shell
 
             foreach (var remote in _remoteCursors.Values)
             {
-                int remoteVisibleIndex = _docToVisualLine.Length > remote.Line ? _docToVisualLine[remote.Line] : remote.Line;
+                int remoteVisibleIndex = GetVisualLineIndexSafe(remote.Line);
                 if (remoteVisibleIndex >= startVisibleIndex && remoteVisibleIndex <= endVisibleIndex)
                 {
                     double caretX = gutterWidth + 10 + (remote.Character * CharWidth) - ScrollX;
@@ -1052,7 +1066,8 @@ namespace SpanCoder.Shell
 
                 for (int v = startVisibleIndex; v <= endVisibleIndex; v++)
                 {
-                    int i = _visibleLines.Count > 0 ? _visibleLines[v] : v;
+                    int i = (_visibleLines.Count > 0 && v < _visibleLines.Count) ? _visibleLines[v] : v;
+                    if (i < 0 || i >= doc!.GetLineCount()) continue;
                     double yOffset = (v * LineHeight) - ScrollY;
 
                     if (_gitLineChanges.TryGetValue(i + 1, out var gitStatus))
@@ -1125,6 +1140,38 @@ namespace SpanCoder.Shell
                     double xOffset = gutterWidth - 18.0 - formattedNum.Width;
                     context.DrawText(formattedNum, new Point(xOffset, yOffset + 1));
                 }
+            }
+        }
+
+        internal static bool TryGetLineRangeSafe(IDocumentView doc, int lineIndex, out long lineStart, out long lineEnd)
+        {
+            lineStart = 0;
+            lineEnd = 0;
+            if (lineIndex < 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                int currentCount = doc.GetLineCount();
+                if (lineIndex >= currentCount)
+                {
+                    return false;
+                }
+
+                lineStart = doc.GetLineStart(lineIndex);
+                lineEnd = (lineIndex + 1 < doc.GetLineCount()) ? doc.GetLineStart(lineIndex + 1) : doc.Length;
+                if (lineEnd < lineStart)
+                {
+                    lineEnd = lineStart;
+                }
+                return true;
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                // Document line count can shrink concurrently on EngineHost.Worker before folding/visible lines refresh.
+                return false;
             }
         }
 

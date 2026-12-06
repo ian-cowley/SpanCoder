@@ -24,11 +24,27 @@ namespace SpanCoder.Shell
 {
     public partial class ShellWindow : Window
     {
+        public long DocumentUiSyncVersion { get; private set; }
+
         public void ConnectEngine(IEngineConnection engine)
         {
+            if (_engine != null)
+            {
+                DisconnectEngine();
+            }
+
             _engine = engine;
             _engine.MessageReceived += OnEngineMessage;
             _aiChatPanel.SetEngineConnection(engine);
+        }
+
+        public void DisconnectEngine()
+        {
+            if (_engine != null)
+            {
+                _engine.MessageReceived -= OnEngineMessage;
+                _engine = null;
+            }
         }
 
 
@@ -41,90 +57,67 @@ namespace SpanCoder.Shell
 
             Dispatcher.UIThread.Post(() =>
             {
+                if (_engine == null || _isWindowClosed) return;
+
                 if (BinaryMessageSerializer.TryParseHeader(payload, out var innerHeader))
                 {
                     LogHelper.Log($"[ShellWindow] OnEngineMessage received: Type={innerHeader.Type}, DocumentId={innerHeader.DocumentId}, Length={innerHeader.Length}");
-                    if (header.Type == MessageTypes.DocumentChanged)
+                    if (innerHeader.Type == MessageTypes.LoadFileResponse)
+                    {
+                        BinaryMessageSerializer.ParseLoadFileResponse(payload, out int docId);
+                        var doc = _engine.GetDocument(docId);
+                        if (doc != null)
+                        {
+                            ApplyLoadedDocumentOnUiThread(docId, doc);
+                            DocumentUiSyncVersion++;
+                        }
+                    }
+                    else if (innerHeader.Type == MessageTypes.DocumentChanged)
                     {
                         BinaryMessageSerializer.ParseDocumentChanged(payload, out int docId, out int offset, out int addedLength, out int deletedLength);
-                        
-                        if (_engine != null)
+                        var doc = _engine.GetDocument(docId);
+                        if (doc != null)
                         {
-                            var doc = _engine.GetDocument(docId);
-                            if (doc != null)
+                            var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => d.Id == docId)).ToList();
+                            if (panesWithDoc.Count == 0)
                             {
-                                var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => d.Id == docId)).ToList();
-                                
-                                if (panesWithDoc.Count == 0)
+                                ApplyLoadedDocumentOnUiThread(docId, doc);
+                            }
+                            else
+                            {
+                                // Incremental edit or background document update in existing panes
+                                foreach (var pane in panesWithDoc)
                                 {
-                                    // New document loaded! Add it to the active pane.
-                                    var newOpenDoc = new OpenDocument(docId, doc.FilePath, doc);
-                                    _activePane.OpenDocuments.Add(newOpenDoc);
-                                    
-                                    SwitchToDocument(newOpenDoc);
+                                    var paneDoc = pane.OpenDocuments.First(d => d.Id == docId);
+                                    paneDoc.Document = doc;
+                                    paneDoc.IsDirty = true;
 
-                                    if (_pendingNavigation.HasValue && _pendingNavigation.Value.FilePath.Equals(doc.FilePath, StringComparison.OrdinalIgnoreCase))
+                                    if (pane.ActiveDocument == paneDoc)
                                     {
-                                        _activePane.Canvas.MoveCaret(_pendingNavigation.Value.Line, _pendingNavigation.Value.Character);
-                                        _pendingNavigation = null;
-                                    }
-                                    
-                                    RequestLspFoldingRanges(docId);
-                                }
-                                else
-                                {
-                                    // Incremental edit or background document update in existing panes
-                                    foreach (var pane in panesWithDoc)
-                                    {
-                                        var paneDoc = pane.OpenDocuments.First(d => d.Id == docId);
-                                        paneDoc.Document = doc;
-                                        paneDoc.IsDirty = true;
-                                        
-                                        if (pane.ActiveDocument == paneDoc)
+                                        pane.Canvas.Document = doc;
+                                        pane.Canvas.InvalidateVisual();
+                                        pane.UpdateScrollbars();
+
+                                        if (pane == _activePane)
                                         {
-                                            pane.Canvas.Document = doc;
-                                            pane.Canvas.InvalidateVisual();
-                                            pane.UpdateScrollbars();
-                                            
-                                            if (pane == _activePane)
-                                            {
-                                                pane.Canvas.AdjustCaret(offset, addedLength, deletedLength);
-                                                TriggerHtmlPreviewUpdate();
-                                            }
-                                            else if (!string.IsNullOrEmpty(pane.Canvas.SearchQuery))
-                                            {
-                                                pane.Canvas.RefreshSearchMatches();
-                                            }
+                                            pane.Canvas.AdjustCaret(offset, addedLength, deletedLength);
+                                            TriggerHtmlPreviewUpdate();
                                         }
-                                        RebuildTabsUI(pane);
+                                        else if (!string.IsNullOrEmpty(pane.Canvas.SearchQuery))
+                                        {
+                                            pane.Canvas.RefreshSearchMatches();
+                                        }
                                     }
+                                    RebuildTabsUI(pane);
                                 }
 
                                 UpdateStatusBar();
                                 UpdateInlayHintsAndCodeLens();
-
-                                // Refresh any visible Git Diff view for this file in real-time
-                                if (!string.IsNullOrEmpty(_fileTree.RootPath))
-                                {
-                                    string baseDir = Directory.Exists(_fileTree.RootPath) ? _fileTree.RootPath : Path.GetDirectoryName(_fileTree.RootPath) ?? "";
-                                    string relPath = Path.GetRelativePath(baseDir, doc.FilePath).Replace("\\", "/");
-                                    string diffUrl = $"gitdiff://{relPath}";
-
-                                    foreach (var pane in _editorPanes)
-                                    {
-                                        if (pane.ActiveDocument != null && pane.ActiveDocument.FilePath.Equals(diffUrl, StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            var gitDiffCtrl = pane.EditorGrid.Children.OfType<GitDiffControl>().FirstOrDefault();
-                                            if (gitDiffCtrl != null)
-                                            {
-                                                RefreshGitDiffControl(gitDiffCtrl, relPath);
-                                            }
-                                        }
-                                    }
-                                }
-
+                                RefreshOpenGitDiffViews(doc.FilePath);
                                 RequestLspFoldingRanges(docId);
                             }
+
+                            DocumentUiSyncVersion++;
                         }
                     }
                     else if (header.Type == MessageTypes.DiagnosticsReport)
@@ -225,7 +218,7 @@ namespace SpanCoder.Shell
                         string json = BinaryMessageSerializer.ParseStringPayload(payload);
                         _aiChatPanel.HandleToolExecutionEvent(json);
                     }
-                    else if (header.Type == MessageTypes.BatchEditResponse)
+                    else if (innerHeader.Type == MessageTypes.BatchEditResponse)
                     {
                         var edits = BinaryMessageSerializer.ParseBatchEditResponse(payload, out int docId);
                         LogHelper.Log($"[ShellWindow] OnEngineMessage BatchEditResponse: docId={docId}, editsCount={edits.Length}");
@@ -237,11 +230,15 @@ namespace SpanCoder.Shell
                             {
                                 var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => d.Id == docId)).ToList();
                                 LogHelper.Log($"[ShellWindow] OnEngineMessage BatchEditResponse: panesWithDocCount={panesWithDoc.Count}");
+                                bool keepClean = panesWithDoc.Count > 0 && panesWithDoc[0].OpenDocuments.First(d => d.Id == docId).SharedState.ConsumePendingCleanBatch();
                                 foreach (var pane in panesWithDoc)
                                 {
                                     var paneDoc = pane.OpenDocuments.First(d => d.Id == docId);
                                     paneDoc.Document = doc;
-                                    paneDoc.IsDirty = true;
+                                    if (!keepClean)
+                                    {
+                                        paneDoc.IsDirty = true;
+                                    }
                                     
                                     if (pane.ActiveDocument == paneDoc)
                                     {
@@ -263,12 +260,81 @@ namespace SpanCoder.Shell
                                 }
                                 UpdateStatusBar();
                                 UpdateInlayHintsAndCodeLens();
+                                RefreshOpenGitDiffViews(doc.FilePath);
                                 RequestLspFoldingRanges(docId);
+                                DocumentUiSyncVersion++;
                             }
                         }
                     }
                 }
             });
+        }
+
+        private void ApplyLoadedDocumentOnUiThread(int docId, IDocumentView doc)
+        {
+            var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => d.Id == docId)).ToList();
+
+            if (panesWithDoc.Count == 0)
+            {
+                var newOpenDoc = new OpenDocument(docId, doc.FilePath, doc);
+                _activePane.OpenDocuments.Add(newOpenDoc);
+                SwitchToDocument(newOpenDoc);
+
+                if (_pendingNavigation.HasValue && _pendingNavigation.Value.FilePath.Equals(doc.FilePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activePane.Canvas.MoveCaret(_pendingNavigation.Value.Line, _pendingNavigation.Value.Character);
+                    _pendingNavigation = null;
+                }
+            }
+            else
+            {
+                foreach (var pane in panesWithDoc)
+                {
+                    var paneDoc = pane.OpenDocuments.First(d => d.Id == docId);
+                    paneDoc.Document = doc;
+                    if (pane.ActiveDocument == paneDoc)
+                    {
+                        pane.Canvas.Document = doc;
+                        pane.Canvas.InvalidateVisual();
+                        pane.UpdateScrollbars();
+                        if (pane == _activePane)
+                        {
+                            TriggerHtmlPreviewUpdate();
+                        }
+                        else if (!string.IsNullOrEmpty(pane.Canvas.SearchQuery))
+                        {
+                            pane.Canvas.RefreshSearchMatches();
+                        }
+                    }
+                    RebuildTabsUI(pane);
+                }
+            }
+
+            UpdateStatusBar();
+            UpdateInlayHintsAndCodeLens();
+            RefreshOpenGitDiffViews(doc.FilePath);
+            RequestLspFoldingRanges(docId);
+        }
+
+        private void RefreshOpenGitDiffViews(string docFilePath)
+        {
+            if (string.IsNullOrEmpty(_fileTree.RootPath)) return;
+
+            string baseDir = Directory.Exists(_fileTree.RootPath) ? _fileTree.RootPath : Path.GetDirectoryName(_fileTree.RootPath) ?? "";
+            string relPath = Path.GetRelativePath(baseDir, docFilePath).Replace("\\", "/");
+            string diffUrl = $"gitdiff://{relPath}";
+
+            foreach (var pane in _editorPanes)
+            {
+                if (pane.ActiveDocument != null && pane.ActiveDocument.FilePath.Equals(diffUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    var gitDiffCtrl = pane.EditorGrid.Children.OfType<GitDiffControl>().FirstOrDefault();
+                    if (gitDiffCtrl != null)
+                    {
+                        RefreshGitDiffControl(gitDiffCtrl, relPath);
+                    }
+                }
+            }
         }
 
         private void UpdateScrollbars()
@@ -325,6 +391,16 @@ namespace SpanCoder.Shell
                     _extensionManager.ExecuteCommand(extId, commandId);
                 }
             }
+        }
+
+        internal void NotifyEngineDocumentClosed(int documentId)
+        {
+            if (_engine == null || documentId <= 0) return;
+            byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize];
+            int len = BinaryMessageSerializer.WriteCloseDocument(buffer, documentId);
+            byte[] finalBuffer = new byte[len];
+            Array.Copy(buffer, 0, finalBuffer, 0, len);
+            _engine.Send(finalBuffer);
         }
 
         private void RequestLspFoldingRanges(int docId)

@@ -12,7 +12,11 @@ namespace SpanCoder.Extensions.Prettier
 {
     internal class Program
     {
+        internal const int MaxIpcFrameBytes = 64 * 1024 * 1024;
         private static readonly SemaphoreSlim _writeLock = new SemaphoreSlim(1, 1);
+
+        internal static bool IsValidFrameLength(int length) =>
+            length >= BinaryMessageSerializer.HeaderSize && length <= MaxIpcFrameBytes;
 
         internal static async Task Main(string[] args)
         {
@@ -66,16 +70,17 @@ namespace SpanCoder.Extensions.Prettier
                 int len = BinaryMessageSerializer.WriteRegisterExtension(buffer, token, jsonBytes);
 
                 SpanCoderDiagnostics.LogInformation("[PrettierPlugin] Registering extension...");
-                await SendMessageAsync(stream, buffer, len);
+                await SendMessageAsync(stream, buffer, len, cancellationToken);
 
                 byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
                 while (client.Connected && !cancellationToken.IsCancellationRequested)
                 {
-                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length);
+                    int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, cancellationToken);
                     if (readBytes <= 0) break;
 
-                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header))
+                    if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header) || !IsValidFrameLength(header.Length))
                     {
+                        SpanCoderDiagnostics.LogWarning($"[PrettierPlugin] Rejected invalid frame length: {header.Length}");
                         break;
                     }
 
@@ -83,7 +88,8 @@ namespace SpanCoder.Extensions.Prettier
                     Array.Copy(headerBuffer, 0, payload, 0, headerBuffer.Length);
                     if (header.Length > headerBuffer.Length)
                     {
-                        await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length);
+                        int bodyBytes = await ReadExactlyAsync(stream, payload, headerBuffer.Length, header.Length - headerBuffer.Length, cancellationToken);
+                        if (bodyBytes < header.Length - headerBuffer.Length) break;
                     }
 
                     if (header.Type == MessageTypes.ExecuteExtensionCommand)
@@ -111,7 +117,10 @@ namespace SpanCoder.Extensions.Prettier
                                 byte[] respBuffer = new byte[respSizeNeeded];
                                 int respLen = BinaryMessageSerializer.WriteFormatDocumentResponse(respBuffer, docId, formatted);
 
-                                await SendMessageAsync(stream, respBuffer, respLen);
+                                await SendMessageAsync(stream, respBuffer, respLen, cancellationToken);
+                            }
+                            catch (OperationCanceledException)
+                            {
                             }
                             catch (Exception ex)
                             {
@@ -120,6 +129,9 @@ namespace SpanCoder.Extensions.Prettier
                         });
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -132,28 +144,28 @@ namespace SpanCoder.Extensions.Prettier
             }
         }
 
+        internal static ProcessStartInfo BuildPrettierProcessStartInfo(string filePath)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = OperatingSystem.IsWindows() ? "npx.cmd" : "npx",
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("prettier");
+            psi.ArgumentList.Add("--stdin-filepath");
+            psi.ArgumentList.Add(filePath);
+            return psi;
+        }
+
         private static async Task<string> FormatContentAsync(string filePath, string content)
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = OperatingSystem.IsWindows() ? "cmd.exe" : "npx",
-                    RedirectStandardInput = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                if (OperatingSystem.IsWindows())
-                {
-                    psi.ArgumentList.Add("/d");
-                    psi.ArgumentList.Add("/c");
-                    psi.ArgumentList.Add("npx");
-                }
-                psi.ArgumentList.Add("prettier");
-                psi.ArgumentList.Add("--stdin-filepath");
-                psi.ArgumentList.Add(filePath);
+                var psi = BuildPrettierProcessStartInfo(filePath);
 
                 using (var proc = Process.Start(psi))
                 {
@@ -164,10 +176,14 @@ namespace SpanCoder.Extensions.Prettier
                             await writer.WriteAsync(content);
                         }
 
-                        string output = await proc.StandardOutput.ReadToEndAsync();
-                        string error = await proc.StandardError.ReadToEndAsync();
+                        var outputTask = proc.StandardOutput.ReadToEndAsync();
+                        var errorTask = proc.StandardError.ReadToEndAsync();
+                        await Task.WhenAll(outputTask, errorTask);
 
                         await proc.WaitForExitAsync();
+
+                        string output = await outputTask;
+                        string error = await errorTask;
 
                         if (proc.ExitCode == 0 && !string.IsNullOrEmpty(output))
                         {
@@ -238,13 +254,13 @@ namespace SpanCoder.Extensions.Prettier
             return string.Join(Environment.NewLine, result);
         }
 
-        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length)
+        private static async Task SendMessageAsync(NetworkStream stream, byte[] buffer, int length, CancellationToken cancellationToken = default)
         {
-            await _writeLock.WaitAsync();
+            await _writeLock.WaitAsync(cancellationToken);
             try
             {
-                await stream.WriteAsync(buffer, 0, length);
-                await stream.FlushAsync();
+                await stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken);
+                await stream.FlushAsync(cancellationToken);
             }
             finally
             {
@@ -252,12 +268,12 @@ namespace SpanCoder.Extensions.Prettier
             }
         }
 
-        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count)
+        private static async Task<int> ReadExactlyAsync(NetworkStream stream, byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
         {
             int totalRead = 0;
             while (totalRead < count)
             {
-                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead));
+                int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead), cancellationToken);
                 if (read <= 0) return totalRead;
                 totalRead += read;
             }

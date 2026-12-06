@@ -53,6 +53,8 @@ namespace SpanCoder.Contracts
         public const byte ExecuteExtensionCommandWithContext = 45;
         public const byte AiToolApproval = 46;
         public const byte AuthHandshake = 47;
+        public const byte LoadFileResponse = 48;
+        public const byte CloseDocument = 49;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -329,6 +331,55 @@ namespace SpanCoder.Contracts
             int readOffset = HeaderSize;
             int pathLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
             return ReadCharSliceChecked(messageBuffer, ref readOffset, pathLen, frameEnd);
+        }
+
+        public static int WriteLoadFileResponse(Span<byte> buffer, int documentId, ReadOnlySpan<char> text)
+        {
+            int textBytesCount = text.Length * sizeof(char);
+            int totalLength = HeaderSize + sizeof(int) + textBytesCount;
+
+            if (buffer.Length < totalLength)
+                throw new ArgumentException("Buffer too small", nameof(buffer));
+
+            WriteHeader(buffer, MessageTypes.LoadFileResponse, totalLength, documentId, 0);
+
+            int textLen = text.Length;
+            MemoryMarshal.Write(buffer.Slice(HeaderSize, sizeof(int)), in textLen);
+
+            if (textBytesCount > 0)
+            {
+                ReadOnlySpan<byte> textSpanBytes = MemoryMarshal.AsBytes(text);
+                textSpanBytes.CopyTo(buffer.Slice(HeaderSize + sizeof(int)));
+            }
+
+            return totalLength;
+        }
+
+        public static ReadOnlySpan<char> ParseLoadFileResponse(ReadOnlySpan<byte> messageBuffer, out int documentId)
+        {
+            int frameEnd = ValidateFrame(messageBuffer, out var header);
+            documentId = header.DocumentId;
+
+            int readOffset = HeaderSize;
+            int textLen = ReadInt32Checked(messageBuffer, ref readOffset, frameEnd);
+            return ReadCharSliceChecked(messageBuffer, ref readOffset, textLen, frameEnd);
+        }
+
+        public static int WriteCloseDocument(Span<byte> buffer, int documentId)
+        {
+            int totalLength = HeaderSize;
+            if (buffer.Length < totalLength)
+                throw new ArgumentException("Buffer too small", nameof(buffer));
+
+            WriteHeader(buffer, MessageTypes.CloseDocument, totalLength, documentId, 0);
+            return totalLength;
+        }
+
+        public static int ParseCloseDocument(ReadOnlySpan<byte> messageBuffer, out int documentId)
+        {
+            ValidateFrame(messageBuffer, out var header);
+            documentId = header.DocumentId;
+            return documentId;
         }
 
         public static int WriteDocumentChanged(Span<byte> buffer, int documentId, int offset, int addedLength, int deletedLength, ReadOnlySpan<char> insertedText)

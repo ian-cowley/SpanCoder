@@ -49,6 +49,51 @@ namespace SpanCoder.Shell
         private List<SearchResult> _searchResults = new();
         private int _currentResultIndex = -1;
         private string _lastSearchQuery = "";
+        private readonly CancellationTokenSource _dialogCts = new();
+        private bool _dialogCtsDisposed;
+        private volatile bool _isClosed;
+
+        private CancellationTokenSource? CreateOperationCts()
+        {
+            if (_isClosed || _dialogCtsDisposed || _owner.IsWindowClosed)
+            {
+                return null;
+            }
+
+            try
+            {
+                return CancellationTokenSource.CreateLinkedTokenSource(_dialogCts.Token, _owner.WindowClosingToken);
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            try
+            {
+                if (!_dialogCtsDisposed && !_dialogCts.IsCancellationRequested)
+                {
+                    _dialogCts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (!_dialogCtsDisposed)
+                {
+                    _dialogCtsDisposed = true;
+                    _dialogCts.Dispose();
+                }
+            }
+
+            base.OnClosed(e);
+        }
 
         public FindReplaceFilesWindow(ShellWindow owner, bool showReplace)
         {
@@ -482,63 +527,91 @@ namespace SpanCoder.Shell
             _lastSearchQuery = "";
         }
 
-        private async Task<bool> RunSearchIfNeeded()
+        private async Task<bool> RunSearchIfNeeded(CancellationToken ct = default)
         {
+            if (_isClosed || _owner.IsWindowClosed || ct.IsCancellationRequested) return false;
             string query = _findBox.Text ?? "";
             if (string.IsNullOrEmpty(query)) return false;
 
             if (_searchResults.Count == 0 || _lastSearchQuery != query)
             {
-                await SearchWorkspaceInternal();
+                await SearchWorkspaceInternal(ct);
             }
 
-            return _searchResults.Count > 0;
+            return !_isClosed && !_owner.IsWindowClosed && !ct.IsCancellationRequested && _searchResults.Count > 0;
         }
 
         private async Task FindNextAsync()
         {
-            bool hasResults = await RunSearchIfNeeded();
-            if (!hasResults) return;
+            using var opCts = CreateOperationCts();
+            if (opCts == null) return;
 
-            _currentResultIndex = (_currentResultIndex + 1) % _searchResults.Count;
-            NavigateToResult(_searchResults[_currentResultIndex]);
+            try
+            {
+                bool hasResults = await RunSearchIfNeeded(opCts.Token);
+                if (!hasResults) return;
+
+                _currentResultIndex = (_currentResultIndex + 1) % _searchResults.Count;
+                NavigateToResult(_searchResults[_currentResultIndex]);
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private async Task FindPreviousAsync()
         {
-            bool hasResults = await RunSearchIfNeeded();
-            if (!hasResults) return;
+            using var opCts = CreateOperationCts();
+            if (opCts == null) return;
 
-            _currentResultIndex = (_currentResultIndex - 1 + _searchResults.Count) % _searchResults.Count;
-            NavigateToResult(_searchResults[_currentResultIndex]);
+            try
+            {
+                bool hasResults = await RunSearchIfNeeded(opCts.Token);
+                if (!hasResults) return;
+
+                _currentResultIndex = (_currentResultIndex - 1 + _searchResults.Count) % _searchResults.Count;
+                NavigateToResult(_searchResults[_currentResultIndex]);
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private async Task SkipFileAsync()
         {
-            bool hasResults = await RunSearchIfNeeded();
-            if (!hasResults) return;
+            using var opCts = CreateOperationCts();
+            if (opCts == null) return;
 
-            if (_currentResultIndex < 0 || _currentResultIndex >= _searchResults.Count)
+            try
             {
-                _currentResultIndex = 0;
-                NavigateToResult(_searchResults[0]);
-                return;
-            }
+                bool hasResults = await RunSearchIfNeeded(opCts.Token);
+                if (!hasResults) return;
 
-            string currentFile = _searchResults[_currentResultIndex].FilePath;
-            for (int offset = 1; offset <= _searchResults.Count; offset++)
-            {
-                int idx = (_currentResultIndex + offset) % _searchResults.Count;
-                if (!string.Equals(_searchResults[idx].FilePath, currentFile, StringComparison.OrdinalIgnoreCase))
+                if (_currentResultIndex < 0 || _currentResultIndex >= _searchResults.Count)
                 {
-                    _currentResultIndex = idx;
-                    NavigateToResult(_searchResults[idx]);
+                    _currentResultIndex = 0;
+                    NavigateToResult(_searchResults[0]);
                     return;
                 }
-            }
 
-            _currentResultIndex = (_currentResultIndex + 1) % _searchResults.Count;
-            NavigateToResult(_searchResults[_currentResultIndex]);
+                string currentFile = _searchResults[_currentResultIndex].FilePath;
+                for (int offset = 1; offset <= _searchResults.Count; offset++)
+                {
+                    int idx = (_currentResultIndex + offset) % _searchResults.Count;
+                    if (!string.Equals(_searchResults[idx].FilePath, currentFile, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _currentResultIndex = idx;
+                        NavigateToResult(_searchResults[idx]);
+                        return;
+                    }
+                }
+
+                _currentResultIndex = (_currentResultIndex + 1) % _searchResults.Count;
+                NavigateToResult(_searchResults[_currentResultIndex]);
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private void NavigateToResult(SearchResult res)
@@ -552,8 +625,9 @@ namespace SpanCoder.Shell
             _owner.ReturnFocusToEditor();
         }
 
-        private async Task SearchWorkspaceInternal()
+        private async Task SearchWorkspaceInternal(CancellationToken ct = default)
         {
+            if (_isClosed || _owner.IsWindowClosed || ct.IsCancellationRequested) return;
             _statusText.IsVisible = false;
             _statusText.Text = "";
 
@@ -597,8 +671,11 @@ namespace SpanCoder.Shell
 
             try
             {
+                ct.ThrowIfCancellationRequested();
                 var searchEngine = new SearchEngine(scanRoot);
                 var results = await searchEngine.SearchAsync(query, isRegex: isRegex, caseSensitive: caseSensitive);
+                ct.ThrowIfCancellationRequested();
+                if (_isClosed || _owner.IsWindowClosed) return;
 
                 // Post-filter by inclusions/exclusions
                 if (fileFilters.Length > 0)
@@ -638,6 +715,9 @@ namespace SpanCoder.Shell
                 _lastSearchQuery = _findBox.Text ?? "";
                 _currentResultIndex = -1;
             }
+            catch (OperationCanceledException)
+            {
+            }
             catch (Exception ex)
             {
                 SpanCoderDiagnostics.LogError($"[FindReplaceFilesWindow] Search error: {ex.Message}");
@@ -646,12 +726,23 @@ namespace SpanCoder.Shell
 
         private async Task TriggerSearchAllAsync()
         {
-            await SearchWorkspaceInternal();
-            _owner.DisplayWorkspaceSearchResults(_findBox.Text ?? "", _searchResults);
+            using var opCts = CreateOperationCts();
+            if (opCts == null) return;
+
+            try
+            {
+                await SearchWorkspaceInternal(opCts.Token);
+                if (_isClosed || _owner.IsWindowClosed || opCts.Token.IsCancellationRequested) return;
+                _owner.DisplayWorkspaceSearchResults(_findBox.Text ?? "", _searchResults);
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
 
         private async Task ExecuteReplaceAllAsync()
         {
+            if (_isClosed || _owner.IsWindowClosed) return;
             _statusText.IsVisible = false;
             _statusText.Text = "";
 
@@ -679,8 +770,18 @@ namespace SpanCoder.Shell
                 }
             }
 
-            await _owner.ReplaceWorkspaceMatchesAsync(find, replace, caseSensitive, matchWholeWord, isRegex, fileFilter);
-            await TriggerSearchAllAsync();
+            using var opCts = CreateOperationCts();
+            if (opCts == null) return;
+
+            try
+            {
+                await _owner.ReplaceWorkspaceMatchesAsync(find, replace, caseSensitive, matchWholeWord, isRegex, fileFilter, opCts.Token);
+                if (_isClosed || _owner.IsWindowClosed || opCts.Token.IsCancellationRequested) return;
+                await TriggerSearchAllAsync();
+            }
+            catch (OperationCanceledException)
+            {
+            }
         }
     }
 }

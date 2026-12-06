@@ -23,9 +23,10 @@ namespace SpanCoder.Shell
         private readonly Button _flashBtn;
         private readonly TextBox _consoleTextBox;
 
+        private readonly object _portLock = new();
         private SerialPort? _serialPort;
-        private bool _isConnected;
-        private bool _isDisposed;
+        private volatile bool _isConnected;
+        private volatile bool _isDisposed;
         private CancellationTokenSource? _readCts;
         private CancellationTokenSource? _probeCts;
 
@@ -264,7 +265,7 @@ namespace SpanCoder.Shell
 
             try
             {
-                _serialPort = new SerialPort(selectedPort, baudRate)
+                var openedPort = new SerialPort(selectedPort, baudRate)
                 {
                     ReadTimeout = 500,
                     WriteTimeout = 500,
@@ -273,8 +274,41 @@ namespace SpanCoder.Shell
                     RtsEnable = true
                 };
 
-                _serialPort.Open();
-                _isConnected = true;
+                openedPort.Open();
+
+                lock (_portLock)
+                {
+                    if (_isDisposed)
+                    {
+                        try
+                        {
+                            if (openedPort.IsOpen) openedPort.Close();
+                            openedPort.Dispose();
+                        }
+                        catch
+                        {
+                            // Best effort cleanup if disposed during open
+                        }
+                        return;
+                    }
+
+                    if (_serialPort != null)
+                    {
+                        try
+                        {
+                            if (_serialPort.IsOpen) _serialPort.Close();
+                            _serialPort.Dispose();
+                        }
+                        catch
+                        {
+                            // Best effort cleanup of prior port
+                        }
+                    }
+
+                    _serialPort = openedPort;
+                    _isConnected = true;
+                }
+
                 _connectBtn.Content = "Disconnect";
                 _connectBtn.Background = new SolidColorBrush(Color.Parse("#CC7A00"));
                 _connectBtn.IsEnabled = true;
@@ -284,7 +318,8 @@ namespace SpanCoder.Shell
                 _readCts?.Cancel();
                 _readCts?.Dispose();
                 _readCts = new CancellationTokenSource();
-                _ = Task.Run(() => ReadSerialLoop(_readCts.Token));
+                var readToken = _readCts.Token;
+                _ = Task.Run(() => ReadSerialLoop(readToken));
 
                 AppendStatusText($"Connected successfully to {selectedPort} @ {baudRate} baud.\n");
                 
@@ -293,65 +328,95 @@ namespace SpanCoder.Shell
             }
             catch (Exception ex)
             {
-                try
+                lock (_portLock)
                 {
-                    _serialPort?.Dispose();
+                    try
+                    {
+                        _serialPort?.Dispose();
+                    }
+                    catch
+                    {
+                        // Ignore dispose errors after failed open
+                    }
+                    _serialPort = null;
+                    _isConnected = false;
                 }
-                catch
-                {
-                    // Ignore dispose errors after failed open
-                }
-                _serialPort = null;
                 AppendStatusText($"Failed to open port {selectedPort}: {ex.Message}\n\n");
                 _connectBtn.IsEnabled = true;
                 _portComboBox.IsEnabled = true;
                 _baudComboBox.IsEnabled = true;
                 _flashBtn.IsEnabled = true;
-                _isConnected = false;
             }
         }
 
         private void Disconnect()
         {
-            _isConnected = false;
-            _probeCts?.Cancel();
-            _probeCts?.Dispose();
-            _probeCts = null;
-            _readCts?.Cancel();
-            _readCts?.Dispose();
-            _readCts = null;
+            SerialPort? portToClose;
+            CancellationTokenSource? probeCts;
+            CancellationTokenSource? readCts;
 
-            if (_serialPort != null)
+            lock (_portLock)
             {
-                try
+                _isConnected = false;
+                probeCts = _probeCts;
+                _probeCts = null;
+                readCts = _readCts;
+                _readCts = null;
+                portToClose = _serialPort;
+                _serialPort = null;
+            }
+
+            probeCts?.Cancel();
+            probeCts?.Dispose();
+            readCts?.Cancel();
+            readCts?.Dispose();
+
+            if (portToClose != null)
+            {
+                lock (_portLock)
                 {
-                    if (_serialPort.IsOpen)
+                    try
                     {
-                        _serialPort.Close();
+                        if (portToClose.IsOpen)
+                        {
+                            portToClose.Close();
+                        }
                     }
-                }
-                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException)
-                {
-                    SpanCoderDiagnostics.LogDebug($"[SerialRepl] Port close during disconnect: {ex.Message}");
-                }
-                finally
-                {
-                    _serialPort.Dispose();
-                    _serialPort = null;
+                    catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[SerialRepl] Port close during disconnect: {ex.Message}");
+                    }
+                    finally
+                    {
+                        portToClose.Dispose();
+                    }
                 }
             }
 
+            void ResetDisconnectedUi()
+            {
+                if (_isDisposed) return;
+
+                _connectBtn.Content = "Connect";
+                _connectBtn.Background = new SolidColorBrush(Color.Parse("#3E3E42"));
+                _stopBtn.IsEnabled = false;
+                _rebootBtn.IsEnabled = false;
+                _portComboBox.IsEnabled = true;
+                _baudComboBox.IsEnabled = true;
+                _flashBtn.IsEnabled = true;
+
+                AppendStatusText("\nDisconnected from port.\n\n");
+            }
+
             if (_isDisposed) return;
-
-            _connectBtn.Content = "Connect";
-            _connectBtn.Background = new SolidColorBrush(Color.Parse("#3E3E42"));
-            _stopBtn.IsEnabled = false;
-            _rebootBtn.IsEnabled = false;
-            _portComboBox.IsEnabled = true;
-            _baudComboBox.IsEnabled = true;
-            _flashBtn.IsEnabled = true;
-
-            AppendStatusText("\nDisconnected from port.\n\n");
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                ResetDisconnectedUi();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(ResetDisconnectedUi);
+            }
         }
 
         protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -456,19 +521,51 @@ namespace SpanCoder.Shell
             }, token);
         }
 
+        internal static string DecodeUtf8Chunk(Decoder decoder, ReadOnlySpan<byte> bytes, bool flush = false)
+        {
+            if (bytes.IsEmpty && !flush) return string.Empty;
+            int maxChars = decoder.GetCharCount(bytes, flush);
+            if (maxChars == 0)
+            {
+                // Advance decoder state so incomplete trailing UTF-8 bytes are buffered for the next chunk.
+                decoder.GetChars(bytes, Span<char>.Empty, flush);
+                return string.Empty;
+            }
+            char[] chars = new char[maxChars];
+            int written = decoder.GetChars(bytes, chars, flush);
+            return written > 0 ? new string(chars, 0, written) : string.Empty;
+        }
+
         private async Task ReadSerialLoop(CancellationToken token)
         {
             byte[] buffer = new byte[1024];
-            while (_isConnected && !token.IsCancellationRequested)
+            Decoder utf8Decoder = Encoding.UTF8.GetDecoder();
+
+            while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    if (_serialPort != null && _serialPort.IsOpen && _serialPort.BytesToRead > 0)
+                    int count = 0;
+                    lock (_portLock)
                     {
-                        int count = _serialPort.Read(buffer, 0, buffer.Length);
-                        if (count > 0)
+                        if (!_isConnected || _isDisposed || _serialPort == null || !_serialPort.IsOpen)
                         {
-                            string text = Encoding.UTF8.GetString(buffer, 0, count);
+                            break;
+                        }
+
+                        int available = _serialPort.BytesToRead;
+                        if (available > 0)
+                        {
+                            int toRead = Math.Min(available, buffer.Length);
+                            count = _serialPort.Read(buffer, 0, toRead);
+                        }
+                    }
+
+                    if (count > 0)
+                    {
+                        string text = DecodeUtf8Chunk(utf8Decoder, buffer.AsSpan(0, count), flush: false);
+                        if (text.Length > 0)
+                        {
                             Dispatcher.UIThread.Post(() =>
                             {
                                 if (!_isDisposed) AppendDeviceText(text);
@@ -500,30 +597,36 @@ namespace SpanCoder.Shell
 
         private void SendString(string text)
         {
-            if (_serialPort != null && _serialPort.IsOpen)
+            lock (_portLock)
             {
-                try
+                if (_serialPort != null && _serialPort.IsOpen && !_isDisposed)
                 {
-                    _serialPort.Write(text);
-                }
-                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing text to serial port: {ex.Message}");
+                    try
+                    {
+                        _serialPort.Write(text);
+                    }
+                    catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
+                    {
+                        SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing text to serial port: {ex.Message}");
+                    }
                 }
             }
         }
 
         private void SendBytes(byte[] bytes)
         {
-            if (_serialPort != null && _serialPort.IsOpen)
+            lock (_portLock)
             {
-                try
+                if (_serialPort != null && _serialPort.IsOpen && !_isDisposed)
                 {
-                    _serialPort.Write(bytes, 0, bytes.Length);
-                }
-                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing bytes to serial port: {ex.Message}");
+                    try
+                    {
+                        _serialPort.Write(bytes, 0, bytes.Length);
+                    }
+                    catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
+                    {
+                        SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed writing bytes to serial port: {ex.Message}");
+                    }
                 }
             }
         }

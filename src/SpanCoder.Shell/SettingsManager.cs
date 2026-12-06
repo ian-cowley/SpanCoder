@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using SpanCoder.Contracts;
@@ -153,7 +154,7 @@ namespace SpanCoder.Shell
             if (string.IsNullOrEmpty(val)) return fallback;
             try
             {
-                return (T)Convert.ChangeType(val, typeof(T));
+                return (T)Convert.ChangeType(val, typeof(T), CultureInfo.InvariantCulture);
             }
             catch
             {

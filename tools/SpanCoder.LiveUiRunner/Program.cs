@@ -198,7 +198,7 @@ namespace SpanCoder.LiveUiRunner
             }
 
             if (ctx == null || fallbackResults.Count > 0) return 1;
-            return ctx.Results.Count == 54 && ctx.Results.All(r => r.Passed) ? 0 : 1;
+            return ctx.Results.Count >= 56 && ctx.Results.All(r => r.Passed) ? 0 : 1;
         }
 
         internal static AutomationElement WaitForMainWindow(int pid, int timeoutMs)

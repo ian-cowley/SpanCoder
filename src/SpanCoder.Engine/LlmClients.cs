@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace SpanCoder.Engine
@@ -167,7 +168,8 @@ namespace SpanCoder.Engine
             string model, 
             string apiKey, 
             List<LlmRequestMessage> messages, 
-            List<LlmTool>? tools = null)
+            List<LlmTool>? tools = null,
+            CancellationToken cancellationToken = default)
         {
             string url;
             string? bearerToken = null;
@@ -211,8 +213,8 @@ namespace SpanCoder.Engine
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
             }
 
-            var response = await _httpClient.SendAsync(request);
-            string responseJson = await response.Content.ReadAsStringAsync();
+            using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            string responseJson = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {

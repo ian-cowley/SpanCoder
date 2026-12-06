@@ -111,6 +111,16 @@ namespace SpanCoder.Tests
             return condition();
         }
 
+        private static bool WaitForUiSync(
+            ShellWindow window,
+            long previousSyncVersion,
+            Func<bool>? extraCondition = null,
+            int timeoutMs = 3000) =>
+            WaitForCondition(
+                () => window.DocumentUiSyncVersion > previousSyncVersion &&
+                      (extraCondition == null || extraCondition()),
+                timeoutMs);
+
         private static string CreateTempFile(string dir, string fileName, string content)
         {
             string path = Path.Combine(dir, fileName);
@@ -223,8 +233,9 @@ namespace SpanCoder.Tests
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "edit.cs", "    start");
 
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var doc = window._activeDocument;
                 Assert.NotNull(doc);
@@ -235,15 +246,17 @@ namespace SpanCoder.Tests
                 canvas.MoveCaret(0, 9); // End of "    start"
 
                 // Type ASCII + Unicode + Tab via TextInput
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeTextInput(" abc 日本語 🚀\t"));
-                Assert.True(WaitForCondition(() => doc.IsDirty && window.GetDocumentText(canvas.Document!).Contains("日本語 🚀\t", StringComparison.Ordinal)));
+                Assert.True(WaitForUiSync(window, syncBefore, () => doc.IsDirty && window.GetDocumentText(canvas.Document!).Contains("日本語 🚀\t", StringComparison.Ordinal)));
 
                 Assert.True(doc.IsDirty);
                 Assert.Equal("edit.cs*", GetTabLabelText(window._activePane, 0));
 
                 // Press Enter -> auto-indents with 4 leading spaces from line 0
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Enter));
-                Assert.True(WaitForCondition(() => canvas.Document!.GetLineCount() == 2));
+                Assert.True(WaitForUiSync(window, syncBefore, () => canvas.Document!.GetLineCount() == 2));
 
                 string fullText = window.GetDocumentText(canvas.Document!);
                 Assert.Equal("    start abc 日本語 🚀\t\n    ", fullText);
@@ -322,8 +335,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "clip.txt", "alpha beta gamma");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var canvas = window.ActiveCanvas;
                 Assert.NotNull(window.Clipboard);
@@ -335,22 +349,25 @@ namespace SpanCoder.Tests
                 Assert.Equal("alpha beta gamma", window.GetDocumentText(canvas.Document!));
 
                 // Cut "beta"
+                syncBefore = window.DocumentUiSyncVersion;
                 await window.ExecuteCutAsync();
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "alpha  gamma"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "alpha  gamma"));
                 Assert.True(window._activeDocument!.IsDirty);
 
                 // Selection-replace on Paste: select "gamma" (offset 7..12) and paste "OMEGA"
                 await window.Clipboard.SetTextAsync("OMEGA");
                 canvas.SetSelection(7, 12);
+                syncBefore = window.DocumentUiSyncVersion;
                 await window.ExecutePasteAsync();
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "alpha  OMEGA"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "alpha  OMEGA"));
 
                 // Paste at caret without selection (caret at index 6 between the two spaces -> "alpha mid  OMEGA")
                 canvas.ClearSelection();
                 canvas.MoveCaret(0, 6);
                 await window.Clipboard.SetTextAsync("mid ");
+                syncBefore = window.DocumentUiSyncVersion;
                 await window.ExecutePasteAsync();
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "alpha mid  OMEGA"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "alpha mid  OMEGA"));
             }
             finally
             {
@@ -514,8 +531,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "find_ui.txt", "first target line\nsecond line");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 // Open via Edit.Find on unselected last line -> must NOT prefill entire last line
                 window.ActiveCanvas.ClearSelection();
@@ -580,8 +598,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "replace.txt", "foo one foo two FOO");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var canvas = window.ActiveCanvas;
                 canvas.MoveCaret(0, 0);
@@ -625,14 +644,16 @@ namespace SpanCoder.Tests
 
                 // Replace current active match (index 0) with "qux" -> search matches & status auto-refresh
                 parts.ReplaceInput.Text = "qux";
+                syncBefore = window.DocumentUiSyncVersion;
                 parts.ReplaceBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert.True(WaitForCondition(() =>
+                Assert.True(WaitForUiSync(window, syncBefore, () =>
                     window.GetDocumentText(canvas.Document!) == "qux one foo two FOO" &&
                     canvas.SearchMatches.Count == 2 &&
                     parts.StatusLabel.Text == "1 of 2"));
 
+                syncBefore = window.DocumentUiSyncVersion;
                 parts.ReplaceAllBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                Assert.True(WaitForCondition(() =>
+                Assert.True(WaitForUiSync(window, syncBefore, () =>
                     window.GetDocumentText(canvas.Document!) == "qux one qux two qux" &&
                     canvas.SearchMatches.Count == 0 &&
                     parts.StatusLabel.Text == "No results"));
@@ -669,16 +690,18 @@ namespace SpanCoder.Tests
                 parts.ReplaceAllBtn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
                 // 2. Empty document
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(emptyPath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
                 parts.FindInput.Text = "anything";
                 Dispatcher.UIThread.RunJobs();
                 Assert.Empty(window.ActiveCanvas.SearchMatches);
                 Assert.Equal("No results", parts.StatusLabel.Text);
 
                 // 3. Invalid regex metacharacter queries must not throw
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(codePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document?.Length == 11));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document?.Length == 11));
                 string[] malformedQueries = { "[unclosed", "(abc", "*+?\\", "(?P<bad" };
                 foreach (var query in malformedQueries)
                 {
@@ -717,12 +740,15 @@ namespace SpanCoder.Tests
                 string fileB = CreateTempFile(tempDir, "b.cs", "content_b");
                 string fileC = CreateTempFile(tempDir, "c.cs", "content_c");
 
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(fileA);
-                Assert.True(WaitForCondition(() => window._activePane.OpenDocuments.Count == 1));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window._activePane.OpenDocuments.Count == 1));
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(fileB);
-                Assert.True(WaitForCondition(() => window._activePane.OpenDocuments.Count == 2));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window._activePane.OpenDocuments.Count == 2));
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(fileC);
-                Assert.True(WaitForCondition(() => window._activePane.OpenDocuments.Count == 3));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window._activePane.OpenDocuments.Count == 3));
 
                 var pane = window._activePane;
                 Assert.Equal(3, pane.TabsContainer.Children.Count);
@@ -795,8 +821,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "normal.cs", "class A {}");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var pane = window._activePane;
                 var normalDoc = window._activeDocument!;
@@ -841,8 +868,9 @@ namespace SpanCoder.Tests
                 string file1 = CreateTempFile(tempDir, "one.cs", "class One {}");
                 string file2 = CreateTempFile(tempDir, "two.cs", "class Two {}");
 
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(file1);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var pane1 = window._activePane;
                 Assert.True(pane1.SplitHandle.IsVisible);
@@ -867,8 +895,9 @@ namespace SpanCoder.Tests
                 Assert.Equal("Maximum 2 editor panes supported.", GetStatusBarText(window));
 
                 // Open file2 in pane2 -> pane1 stays on file1 independently
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(file2);
-                Assert.True(WaitForCondition(() => pane2.OpenDocuments.Count == 2));
+                Assert.True(WaitForUiSync(window, syncBefore, () => pane2.OpenDocuments.Count == 2));
                 Assert.Equal(file2, pane2.ActiveDocument!.FilePath);
                 Assert.Single(pane1.OpenDocuments);
                 Assert.Equal(file1, pane1.ActiveDocument!.FilePath);
@@ -942,8 +971,9 @@ namespace SpanCoder.Tests
                 string wideLine = new string('x', 500);
                 string tallWideContent = string.Join("\n", Enumerable.Range(0, 250).Select(i => i == 0 ? wideLine : $"line {i}"));
                 string filePath = CreateTempFile(tempDir, "scroll.txt", tallWideContent);
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => pane.Canvas.Document != null && pane.Canvas.Bounds.Height > 0));
+                Assert.True(WaitForUiSync(window, syncBefore, () => pane.Canvas.Document != null && pane.Canvas.Bounds.Height > 0));
                 Dispatcher.UIThread.RunJobs();
 
                 Assert.True(pane.VScroll.IsEnabled);
@@ -1010,8 +1040,9 @@ namespace SpanCoder.Tests
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string code = "class Demo\n{\n    int x = 1;\n    int y = 2;\n}\n";
                 string filePath = CreateTempFile(tempDir, "gutter.cs", code);
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null && window.ActiveCanvas.Bounds.Height > 0));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null && window.ActiveCanvas.Bounds.Height > 0));
 
                 var canvas = window.ActiveCanvas;
                 double gutterWidth = canvas.GetGutterWidth();
@@ -1193,8 +1224,9 @@ namespace SpanCoder.Tests
 
                 // 1. Empty document stress
                 string emptyPath = CreateTempFile(tempDir, "stress_empty.cs", "");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(emptyPath);
-                Assert.True(WaitForCondition(() => canvas.Document != null && canvas.Bounds.Height > 0, timeoutMs: 10000));
+                Assert.True(WaitForUiSync(window, syncBefore, () => canvas.Document != null && canvas.Bounds.Height > 0, timeoutMs: 10000));
                 canvas.MoveCaret(0, 0);
                 canvas.EnsureCaretVisible();
                 canvas.UpdateSearchQuery("anything");
@@ -1207,8 +1239,9 @@ namespace SpanCoder.Tests
                 // 2. Single 20,000-character line stress
                 string longLine = new string('a', 20_000) + "NEEDLE";
                 string longPath = CreateTempFile(tempDir, "stress_20k.txt", longLine);
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(longPath);
-                Assert.True(WaitForCondition(() => canvas.Document?.Length == 20_006, timeoutMs: 10000));
+                Assert.True(WaitForUiSync(window, syncBefore, () => canvas.Document?.Length == 20_006, timeoutMs: 10000));
                 Dispatcher.UIThread.RunJobs();
 
                 Assert.True(pane.HScroll.IsEnabled);
@@ -1240,8 +1273,9 @@ namespace SpanCoder.Tests
                         lines.Add($"    int var_{i} = {i};");
                 }
                 string bigPath = CreateTempFile(tempDir, "stress_5000.cs", string.Join("\n", lines));
+                syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(bigPath);
-                Assert.True(WaitForCondition(() => canvas.Document?.GetLineCount() == 5000, timeoutMs: 10000));
+                Assert.True(WaitForUiSync(window, syncBefore, () => canvas.Document?.GetLineCount() == 5000, timeoutMs: 10000));
                 Dispatcher.UIThread.RunJobs();
 
                 Assert.True(pane.VScroll.IsEnabled);
@@ -1375,8 +1409,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "undo_redo.txt", "hello");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var canvas = window.ActiveCanvas;
                 var doc = window._activeDocument!;
@@ -1388,31 +1423,37 @@ namespace SpanCoder.Tests
 
                 // 1. Insert " world"
                 canvas.MoveCaret(0, 5);
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeTextInput(" world"));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello world"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello world"));
 
                 // 2. Selection-replace "world" -> "earth" (BatchEdit)
                 canvas.SetSelection(6, 11);
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeTextInput("earth"));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello earth"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello earth"));
 
                 // 3. Delete last character via Backspace
                 canvas.MoveCaret(0, 11);
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Back));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello eart"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello eart"));
                 Assert.Equal(3, doc.UndoStack.Count);
 
                 // Undo #3 via Ctrl+Z -> "hello earth"
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello earth"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello earth"));
 
                 // Undo #2 via Edit.Undo command -> "hello world"
+                syncBefore = window.DocumentUiSyncVersion;
                 window.ExecuteCommand("Edit.Undo");
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello world"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello world"));
 
                 // Undo #1 via Ctrl+Z -> "hello"
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello"));
                 Assert.Empty(doc.UndoStack);
                 Assert.Equal(3, doc.RedoStack.Count);
 
@@ -1422,14 +1463,17 @@ namespace SpanCoder.Tests
                 Assert.Equal("hello", window.GetDocumentText(canvas.Document!));
 
                 // Redo via Ctrl+Y -> "hello world", then Edit.Redo -> "hello earth", then Ctrl+Shift+Z -> "hello eart"
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Y, KeyModifiers.Control));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello world"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello world"));
 
+                syncBefore = window.DocumentUiSyncVersion;
                 window.ExecuteCommand("Edit.Redo");
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello earth"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello earth"));
 
+                syncBefore = window.DocumentUiSyncVersion;
                 canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control | KeyModifiers.Shift));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!) == "hello eart"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "hello eart"));
                 Assert.Empty(doc.RedoStack);
             }
             finally
@@ -1448,8 +1492,9 @@ namespace SpanCoder.Tests
             {
                 window = CreateShellWithEngine(out engine, out tempDir);
                 string filePath = CreateTempFile(tempDir, "find_toggles.txt", "foo Foo foobar foo123");
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document != null));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
 
                 var canvas = window.ActiveCanvas;
                 canvas.MoveCaret(0, 0);
@@ -1512,8 +1557,9 @@ namespace SpanCoder.Tests
                     .Select(i => i == 250 ? new string('w', 260) : "short")
                     .ToArray();
                 string filePath = CreateTempFile(tempDir, "long_line_250.txt", string.Join("\n", lines));
+                long syncBefore = window.DocumentUiSyncVersion;
                 window.OpenFile(filePath);
-                Assert.True(WaitForCondition(() => window.ActiveCanvas.Document?.GetLineCount() == 300 && window.ActiveCanvas.Bounds.Width > 0));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document?.GetLineCount() == 300 && window.ActiveCanvas.Bounds.Width > 0));
                 Dispatcher.UIThread.RunJobs();
 
                 var pane = window._activePane;
@@ -1574,6 +1620,161 @@ namespace SpanCoder.Tests
                 }
             }
             Assert.True(highlightPixels > 10, $"Expected search highlight pixels in text area, got {highlightPixels}");
+        }
+
+        [AvaloniaFact]
+        public async Task OffsetZero_TypeEnterBackspaceUndoRedoAndSave_PreservesFullMultilineFile()
+        {
+            ShellWindow? window = null;
+            EngineHost? engine = null;
+            string? tempDir = null;
+            try
+            {
+                window = CreateShellWithEngine(out engine, out tempDir);
+                const string initialContent = "line1\nline2\nline3\n";
+                string filePath = CreateTempFile(tempDir, "offset0.cs", initialContent);
+
+                long syncBefore = window.DocumentUiSyncVersion;
+                window.OpenFile(filePath);
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
+
+                var doc = window._activeDocument!;
+                var canvas = window.ActiveCanvas;
+                canvas.MoveCaret(0, 0);
+                Assert.Equal(0, canvas.CaretAbsoluteOffset);
+
+                // 1. Type prefix at offset 0 (Line 1, Col 1) -> must preserve entire multi-line file
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeTextInput("// head "));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head line1\nline2\nline3\n"));
+                Assert.True(doc.IsDirty);
+                Assert.Equal("offset0.cs*", GetTabLabelText(window._activePane, 0));
+                Assert.Equal(0, canvas.CaretLine);
+                Assert.Equal(8, canvas.CaretCol);
+                Assert.Contains("Line: 1, Col: 9", GetStatusBarText(window), StringComparison.Ordinal);
+
+                // 2. Press Enter at offset 8 -> splits line 0 into two lines
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Enter));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head \nline1\nline2\nline3\n"));
+                Assert.Equal(1, canvas.CaretLine);
+                Assert.Equal(0, canvas.CaretCol);
+
+                // 3. Press Backspace at line 1 col 0 -> rejoins line 0
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Back));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head line1\nline2\nline3\n"));
+                Assert.Equal(0, canvas.CaretLine);
+                Assert.Equal(8, canvas.CaretCol);
+
+                // 4. Undo all 3 edits back to original multi-line content (including at offset 0)
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head \nline1\nline2\nline3\n"));
+
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head line1\nline2\nline3\n"));
+
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == initialContent));
+                Assert.Equal(0, canvas.CaretLine);
+                Assert.Equal(0, canvas.CaretCol);
+
+                // 5. Redo prefix at offset 0 and save to disk
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeKeyDown(Key.Y, KeyModifiers.Control));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!) == "// head line1\nline2\nline3\n"));
+                Assert.Equal(0, canvas.CaretLine);
+                Assert.Equal(8, canvas.CaretCol);
+
+                await window.SaveFileAsync();
+                Dispatcher.UIThread.RunJobs();
+                Assert.False(doc.IsDirty);
+                Assert.Equal("offset0.cs", GetTabLabelText(window._activePane, 0));
+                Assert.Equal("// head line1\nline2\nline3\n", File.ReadAllText(filePath));
+            }
+            finally
+            {
+                CloseShellCleanly(window, engine, tempDir);
+            }
+        }
+
+        [AvaloniaFact]
+        public void RapidEditBurst_UndoRedoAndFoldingRecomputation_ProducesExactTextAndCaret()
+        {
+            ShellWindow? window = null;
+            EngineHost? engine = null;
+            string? tempDir = null;
+            try
+            {
+                window = CreateShellWithEngine(out engine, out tempDir);
+                const string initialContent = "class Burst\n{\n    int x = 0;\n}\n";
+                string filePath = CreateTempFile(tempDir, "burst.cs", initialContent);
+
+                long syncBefore = window.DocumentUiSyncVersion;
+                window.OpenFile(filePath);
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.ActiveCanvas.Document != null));
+
+                var canvas = window.ActiveCanvas;
+                canvas.MoveCaret(2, 14); // End of "    int x = 0;"
+
+                // 20 rapid synced character insertions
+                for (int i = 0; i < 20; i++)
+                {
+                    char ch = (char)('a' + (i % 20));
+                    long stepSync = window.DocumentUiSyncVersion;
+                    canvas.RaiseEvent(MakeTextInput(ch.ToString()));
+                    Assert.True(WaitForUiSync(window, stepSync));
+                }
+
+                const string insertedComment = "abcdefghijklmnopqrst";
+                string afterInsertText = $"class Burst\n{{\n    int x = 0;{insertedComment}\n}}\n";
+                Assert.Equal(afterInsertText, window.GetDocumentText(canvas.Document!));
+                Assert.Equal(2, canvas.CaretLine);
+                Assert.Equal(34, canvas.CaretCol);
+
+                // 20 rapid Ctrl+Z undos -> exact original text and caret
+                long expectedVersion = window.DocumentUiSyncVersion + 20;
+                for (int i = 0; i < 20; i++)
+                {
+                    canvas.RaiseEvent(MakeKeyDown(Key.Z, KeyModifiers.Control));
+                }
+                Assert.True(WaitForCondition(() => window.DocumentUiSyncVersion >= expectedVersion, timeoutMs: 5000));
+                Assert.Equal(initialContent, window.GetDocumentText(canvas.Document!));
+                Assert.Equal(2, canvas.CaretLine);
+                Assert.Equal(14, canvas.CaretCol);
+
+                // 20 rapid Ctrl+Y redos -> exact inserted text and caret
+                expectedVersion = window.DocumentUiSyncVersion + 20;
+                for (int i = 0; i < 20; i++)
+                {
+                    canvas.RaiseEvent(MakeKeyDown(Key.Y, KeyModifiers.Control));
+                }
+                Assert.True(WaitForCondition(() => window.DocumentUiSyncVersion >= expectedVersion, timeoutMs: 5000));
+                Assert.Equal(afterInsertText, window.GetDocumentText(canvas.Document!));
+                Assert.Equal(2, canvas.CaretLine);
+                Assert.Equal(34, canvas.CaretCol);
+
+                // Insert a nested braced block (multi-line) and verify folding ranges recompute cleanly
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.MoveCaret(2, 34);
+                canvas.RaiseEvent(MakeKeyDown(Key.Enter));
+                Assert.True(WaitForUiSync(window, syncBefore));
+
+                syncBefore = window.DocumentUiSyncVersion;
+                canvas.RaiseEvent(MakeTextInput("if (true)\n    {\n        x++;\n    }"));
+                Assert.True(WaitForUiSync(window, syncBefore, () => window.GetDocumentText(canvas.Document!).Contains("if (true)", StringComparison.Ordinal)));
+
+                Assert.True(canvas.FoldingRanges.Count >= 2, $"Expected >= 2 folding ranges after nested block insert, got {canvas.FoldingRanges.Count}");
+                Assert.Equal(6, canvas.CaretLine);
+                Assert.Equal(5, canvas.CaretCol);
+            }
+            finally
+            {
+                CloseShellCleanly(window, engine, tempDir);
+            }
         }
     }
 }

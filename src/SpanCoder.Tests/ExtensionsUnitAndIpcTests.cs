@@ -1,10 +1,13 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using SpanCoder.App;
 using SpanCoder.Contracts;
 using Xunit;
 
@@ -320,6 +323,228 @@ namespace SpanCoder.Tests
             cts.Cancel();
             serverClient.Close();
             await clientTask;
+        }
+
+        // -----------------------------------------------------------------
+        // ExtensionManager & Extension Hardening Tests
+        // -----------------------------------------------------------------
+
+        [Fact]
+        public void ExtensionManager_ResolveLaunchTarget_PrefersNativeApphostAndFallsBackToDotnet()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "SpanCoder_ExtTarget_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string dllPath = Path.Combine(tempDir, "MySampleExtension.dll");
+                File.WriteAllText(dllPath, "");
+
+                // 1. No native executable yet -> falls back to dotnet <dll>
+                var (exeFallback, argFallback) = ExtensionManager.ResolveLaunchTarget(dllPath);
+                Assert.Equal("dotnet", exeFallback);
+                Assert.Equal(dllPath, argFallback);
+
+                // 2. Native apphost present -> launches directly without dotnet
+                string nativeExePath = Path.Combine(
+                    tempDir,
+                    OperatingSystem.IsWindows() ? "MySampleExtension.exe" : "MySampleExtension");
+                File.WriteAllText(nativeExePath, "");
+
+                var (exeNative, argNative) = ExtensionManager.ResolveLaunchTarget(dllPath);
+                Assert.Equal(nativeExePath, exeNative);
+                Assert.Null(argNative);
+
+                // 3. Explicit non-dll entry point -> launched directly
+                var (exeDirect, argDirect) = ExtensionManager.ResolveLaunchTarget(nativeExePath);
+                Assert.Equal(nativeExePath, exeDirect);
+                Assert.Null(argDirect);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                    Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public void Prettier_BuildProcessStartInfo_AvoidsCmdExeAndPreservesMetacharacters()
+        {
+            const string dangerousPath = "src/dir&calc|echo^%PATH%/sample.js";
+            ProcessStartInfo psi = SpanCoder.Extensions.Prettier.Program.BuildPrettierProcessStartInfo(dangerousPath);
+
+            Assert.False(psi.UseShellExecute);
+            Assert.NotEqual("cmd.exe", Path.GetFileName(psi.FileName), StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(OperatingSystem.IsWindows() ? "npx.cmd" : "npx", psi.FileName);
+            Assert.Equal(3, psi.ArgumentList.Count);
+            Assert.Equal("prettier", psi.ArgumentList[0]);
+            Assert.Equal("--stdin-filepath", psi.ArgumentList[1]);
+            Assert.Equal(dangerousPath, psi.ArgumentList[2]);
+        }
+
+        [Fact]
+        public async Task ExtensionIpc_RejectsInvalidAndOversizedFramesWithoutOom()
+        {
+            Assert.False(SpanCoder.Extensions.Prettier.Program.IsValidFrameLength(0));
+            Assert.False(SpanCoder.Extensions.Prettier.Program.IsValidFrameLength(BinaryMessageSerializer.HeaderSize - 1));
+            Assert.False(SpanCoder.Extensions.Prettier.Program.IsValidFrameLength(int.MaxValue));
+            Assert.True(SpanCoder.Extensions.Prettier.Program.IsValidFrameLength(BinaryMessageSerializer.HeaderSize));
+
+            Assert.False(SpanCoder.Extensions.Languages.Program.IsValidFrameLength(-1));
+            Assert.False(SpanCoder.Extensions.Languages.Program.IsValidFrameLength(int.MaxValue));
+            Assert.False(SpanCoder.Extensions.HtmlPreview.Program.IsValidFrameLength(4));
+            Assert.False(SpanCoder.Extensions.HtmlPreview.Program.IsValidFrameLength(int.MaxValue));
+
+            // Send an oversized frame header over TCP to HtmlPreview and confirm clean exit (no OOM)
+            string manifestPath = FindPluginManifestPath("SpanCoder.Extensions.HtmlPreview");
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var clientTask = SpanCoder.Extensions.HtmlPreview.Program.RunAsync(port, manifestPath, cts.Token);
+
+            using var serverClient = await listener.AcceptTcpClientAsync(cts.Token);
+            using var stream = serverClient.GetStream();
+
+            _ = await ReadFrameAsync(stream, cts.Token);
+
+            byte[] bogusHeader = new byte[BinaryMessageSerializer.HeaderSize];
+            BinaryMessageSerializer.WriteHeader(bogusHeader, MessageTypes.ExecuteExtensionCommandWithContext, int.MaxValue, 1, 0);
+            await stream.WriteAsync(bogusHeader, cts.Token);
+            await stream.FlushAsync(cts.Token);
+
+            var completed = await Task.WhenAny(clientTask, Task.Delay(TimeSpan.FromSeconds(5), cts.Token));
+            Assert.Same(clientTask, completed);
+            await clientTask;
+        }
+
+        [Fact]
+        public async Task ExtensionManager_OverlappingFormatRequests_SerializesAndNeverMisattributesDelayedResponse()
+        {
+            string tempPluginsDir = Path.Combine(Path.GetTempPath(), "SpanCoder_ExtFmtOverlap_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempPluginsDir);
+            try
+            {
+                using var manager = new ExtensionManager(tempPluginsDir);
+                var registeredTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                manager.ExtensionRegistered += (id, _) =>
+                {
+                    if (id == "prettier-extension") registeredTcs.TrySetResult(true);
+                };
+
+                manager.Start();
+
+                using var client = new TcpClient();
+                await client.ConnectAsync("127.0.0.1", manager.Port);
+                using var stream = client.GetStream();
+
+                string token = Guid.NewGuid().ToString("N");
+                manager.AddPendingToken(token, "prettier-extension");
+                byte[] jsonBytes = Encoding.UTF8.GetBytes("{\"id\":\"prettier-extension\",\"formatters\":[\".js\"]}");
+                byte[] regBuf = new byte[BinaryMessageSerializer.HeaderSize + 16 + token.Length * 2 + jsonBytes.Length];
+                int regLen = BinaryMessageSerializer.WriteRegisterExtension(regBuf, token, jsonBytes);
+                await stream.WriteAsync(regBuf.AsMemory(0, regLen));
+                await stream.FlushAsync();
+
+                Assert.True(await registeredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                bool secondArrivedBeforeFirstReply = false;
+                var mockExtTask = Task.Run(async () =>
+                {
+                    byte[] req1 = await ReadFrameAsync(stream, cts.Token);
+                    BinaryMessageSerializer.ParseFormatDocumentRequest(req1, out int docId1, out _, out string content1);
+
+                    // Delay replying to req1 while second caller is already queued; req2 must NOT be on the wire yet
+                    await Task.Delay(80, cts.Token);
+                    secondArrivedBeforeFirstReply = stream.DataAvailable;
+
+                    string formatted1 = content1 + " // formatted";
+                    byte[] respBuf1 = new byte[BinaryMessageSerializer.HeaderSize + 16 + formatted1.Length * 2];
+                    int respLen1 = BinaryMessageSerializer.WriteFormatDocumentResponse(respBuf1, docId1, formatted1);
+                    await stream.WriteAsync(respBuf1.AsMemory(0, respLen1), cts.Token);
+                    await stream.FlushAsync(cts.Token);
+
+                    byte[] req2 = await ReadFrameAsync(stream, cts.Token);
+                    BinaryMessageSerializer.ParseFormatDocumentRequest(req2, out int docId2, out _, out string content2);
+
+                    string formatted2 = content2 + " // formatted";
+                    byte[] respBuf2 = new byte[BinaryMessageSerializer.HeaderSize + 16 + formatted2.Length * 2];
+                    int respLen2 = BinaryMessageSerializer.WriteFormatDocumentResponse(respBuf2, docId2, formatted2);
+                    await stream.WriteAsync(respBuf2.AsMemory(0, respLen2), cts.Token);
+                    await stream.FlushAsync(cts.Token);
+                }, cts.Token);
+
+                Task<string?> firstTask = manager.FormatDocumentAsync("prettier-extension", 42, "a.js", "v1");
+                await Task.Delay(25);
+                Task<string?> secondTask = manager.FormatDocumentAsync("prettier-extension", 42, "a.js", "v2");
+
+                string? firstResult = await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+                string? secondResult = await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
+                await mockExtTask;
+
+                Assert.False(secondArrivedBeforeFirstReply, "Second overlapping format request must wait on per-key semaphore until first completes");
+                Assert.Equal("v1 // formatted", firstResult);
+                Assert.Equal("v2 // formatted", secondResult);
+            }
+            finally
+            {
+                if (Directory.Exists(tempPluginsDir))
+                    Directory.Delete(tempPluginsDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task ExtensionManager_Dispose_CancelsPendingFormatRequestsImmediately()
+        {
+            string tempPluginsDir = Path.Combine(Path.GetTempPath(), "SpanCoder_ExtDispose_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempPluginsDir);
+            try
+            {
+                var manager = new ExtensionManager(tempPluginsDir);
+                var registeredTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                manager.ExtensionRegistered += (id, _) =>
+                {
+                    if (id == "prettier-extension") registeredTcs.TrySetResult(true);
+                };
+
+                manager.Start();
+
+                using var client = new TcpClient();
+                await client.ConnectAsync("127.0.0.1", manager.Port);
+                using var stream = client.GetStream();
+
+                string token = Guid.NewGuid().ToString("N");
+                manager.AddPendingToken(token, "prettier-extension");
+                byte[] jsonBytes = Encoding.UTF8.GetBytes("{\"id\":\"prettier-extension\",\"formatters\":[\".js\"]}");
+                byte[] regBuf = new byte[BinaryMessageSerializer.HeaderSize + 16 + token.Length * 2 + jsonBytes.Length];
+                int regLen = BinaryMessageSerializer.WriteRegisterExtension(regBuf, token, jsonBytes);
+                await stream.WriteAsync(regBuf.AsMemory(0, regLen));
+                await stream.FlushAsync();
+
+                Assert.True(await registeredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                var sw = Stopwatch.StartNew();
+                Task<string?> pendingFormat = manager.FormatDocumentAsync("prettier-extension", 7, "a.js", "code1");
+                await Task.Delay(25);
+                Task<string?> queuedFormat = manager.FormatDocumentAsync("prettier-extension", 7, "a.js", "code2");
+                await Task.Delay(25);
+                manager.Dispose();
+                manager.Dispose(); // Verify idempotent dispose
+
+                string? result1 = await pendingFormat.WaitAsync(TimeSpan.FromSeconds(2));
+                string? result2 = await queuedFormat.WaitAsync(TimeSpan.FromSeconds(2));
+                sw.Stop();
+
+                Assert.Null(result1);
+                Assert.Null(result2);
+                Assert.True(sw.ElapsedMilliseconds < 1500, $"Dispose should cancel pending and queued format calls immediately, took {sw.ElapsedMilliseconds}ms");
+            }
+            finally
+            {
+                if (Directory.Exists(tempPluginsDir))
+                    Directory.Delete(tempPluginsDir, recursive: true);
+            }
         }
     }
 }

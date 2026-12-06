@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
@@ -69,6 +70,17 @@ namespace SpanCoder.Shell
                 return;
             }
 
+            var otherPaneDoc = _editorPanes
+                .SelectMany(p => p.OpenDocuments)
+                .FirstOrDefault(d => d.FilePath.Equals(filePath, StringComparison.OrdinalIgnoreCase));
+            if (otherPaneDoc != null)
+            {
+                var sharedCopy = new OpenDocument(otherPaneDoc.SharedState);
+                _activePane.OpenDocuments.Add(sharedCopy);
+                SwitchToDocument(sharedCopy);
+                return;
+            }
+
             byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4 + filePath.Length * 2];
             BinaryMessageSerializer.WriteLoadFile(buffer, filePath);
             _engine.Send(buffer);
@@ -129,49 +141,79 @@ namespace SpanCoder.Shell
 
         public async Task SaveFileAsync()
         {
-            if (_activeDocument != null && _activeDocument.Document != null)
+            var targetDoc = _activeDocument;
+            if (targetDoc != null && targetDoc.Document != null)
             {
                 try
                 {
-                    string text = GetDocumentText(_activeDocument.Document);
+                    long expectedVersion = targetDoc.SharedState.CaptureEditVersion();
+                    string text = GetDocumentText(targetDoc.Document);
 
                     bool formatOnSave = SettingsManager.Get<bool>("editor.formatOnSave", false);
-                    string ext = System.IO.Path.GetExtension(_activeDocument.FilePath) ?? "";
+                    string ext = System.IO.Path.GetExtension(targetDoc.FilePath) ?? "";
                     if (formatOnSave && _extensionManager != null && _formattersByFileExtension.TryGetValue(ext, out var extId))
                     {
                         _statusBar.Text = "Formatting document...";
-                        string? formattedText = await _extensionManager.FormatDocumentAsync(extId, _activeDocument.Id, _activeDocument.FilePath, text);
-                        if (formattedText != null && formattedText != text)
+                        string? formattedText = await _extensionManager.FormatDocumentAsync(extId, targetDoc.Id, targetDoc.FilePath, text);
+                        if (_isWindowClosed || WindowClosingToken.IsCancellationRequested) return;
+                        if (formattedText != null && formattedText != text && targetDoc.SharedState.CaptureEditVersion() == expectedVersion)
                         {
                             text = formattedText;
-                            ReplaceDocumentText(_activeDocument.Id, text);
+                            targetDoc.SharedState.MarkPendingCleanBatch();
+                            ReplaceDocumentText(targetDoc.Id, text);
+                            expectedVersion = targetDoc.SharedState.CaptureEditVersion();
                         }
                     }
 
-                    System.IO.File.WriteAllText(_activeDocument.FilePath, text);
-                    int savedDocId = _activeDocument.Id;
-                    foreach (var pane in _editorPanes)
+                    await AtomicFileWriter.WriteAllTextAsync(targetDoc.FilePath, text, WindowClosingToken);
+                    if (_isWindowClosed) return;
+
+                    int savedDocId = targetDoc.Id;
+                    bool modifiedDuringSave = targetDoc.SharedState.CaptureEditVersion() != expectedVersion;
+                    if (!modifiedDuringSave)
                     {
-                        bool paneChanged = false;
-                        foreach (var paneDoc in pane.OpenDocuments.Where(d => d.Id == savedDocId))
+                        foreach (var pane in _editorPanes)
                         {
-                            paneDoc.IsDirty = false;
-                            paneChanged = true;
+                            bool paneChanged = false;
+                            foreach (var paneDoc in pane.OpenDocuments.Where(d => d.Id == savedDocId))
+                            {
+                                paneDoc.IsDirty = false;
+                                paneChanged = true;
+                            }
+                            if (paneChanged)
+                            {
+                                RebuildTabsUI(pane);
+                            }
                         }
-                        if (paneChanged)
+                        if (_engine != null)
                         {
-                            RebuildTabsUI(pane);
+                            byte[] saveMsg = new byte[BinaryMessageSerializer.HeaderSize];
+                            BinaryMessageSerializer.WriteSaveFile(saveMsg, savedDocId);
+                            _engine.Send(saveMsg);
                         }
+                        _statusBar.Text = $"File saved: {targetDoc.FilePath}";
                     }
-                    if (_engine != null)
+                    else
                     {
-                        byte[] saveMsg = new byte[BinaryMessageSerializer.HeaderSize];
-                        BinaryMessageSerializer.WriteSaveFile(saveMsg, savedDocId);
-                        _engine.Send(saveMsg);
+                        targetDoc.IsDirty = true;
+                        foreach (var pane in _editorPanes)
+                        {
+                            if (pane.OpenDocuments.Any(d => d.Id == savedDocId))
+                            {
+                                RebuildTabsUI(pane);
+                            }
+                        }
+                        _statusBar.Text = $"File saved (newer edits remain unsaved): {targetDoc.FilePath}";
                     }
-                    _statusBar.Text = $"File saved: {_activeDocument.FilePath}";
-                    _ = RefreshGitStatusAsync();
-                    RunLiveUnitTests();
+
+                    if (!_isWindowClosed && !WindowClosingToken.IsCancellationRequested)
+                    {
+                        _ = RefreshGitStatusAsync();
+                        RunLiveUnitTests();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
                 }
                 catch (Exception ex)
                 {
@@ -223,6 +265,7 @@ namespace SpanCoder.Shell
                 openDoc.UndoStack.RemoveFirst();
             }
             openDoc.RedoStack.Clear();
+            openDoc.SharedState.MarkEdit();
         }
 
         public void PerformUndo()
@@ -237,6 +280,7 @@ namespace SpanCoder.Shell
             {
                 doc.RedoStack.RemoveFirst();
             }
+            doc.SharedState.MarkEdit();
 
             SendUndoRedoBatch(doc.Id, tx.InverseEdits);
         }
@@ -253,6 +297,7 @@ namespace SpanCoder.Shell
             {
                 doc.UndoStack.RemoveFirst();
             }
+            doc.SharedState.MarkEdit();
 
             SendUndoRedoBatch(doc.Id, tx.ForwardEdits);
         }
@@ -346,13 +391,15 @@ namespace SpanCoder.Shell
             {
                 var dialog = new SaveChangesDialog(new List<string> { System.IO.Path.GetFileName(docToClose.FilePath) });
                 await dialog.ShowDialog(this);
+                if (_isWindowClosed) return;
 
                 if (dialog.Result == SaveChangesDialog.DialogResult.Save)
                 {
                     try
                     {
                         string text = GetDocumentText(docToClose.Document);
-                        System.IO.File.WriteAllText(docToClose.FilePath, text);
+                        await AtomicFileWriter.WriteAllTextAsync(docToClose.FilePath, text, WindowClosingToken);
+                        if (_isWindowClosed) return;
                         docToClose.IsDirty = false;
                         if (_engine != null)
                         {
@@ -360,6 +407,10 @@ namespace SpanCoder.Shell
                             BinaryMessageSerializer.WriteSaveFile(saveMsg, docToClose.Id);
                             _engine.Send(saveMsg);
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
                     }
                     catch (Exception ex)
                     {
@@ -376,6 +427,7 @@ namespace SpanCoder.Shell
             var pane = _editorPanes.FirstOrDefault(p => p.OpenDocuments.Contains(docToClose));
             if (pane == null) return;
 
+            int closedDocId = docToClose.Id;
             pane.OpenDocuments.Remove(docToClose);
 
             if (pane.OpenDocuments.Count == 0)
@@ -417,6 +469,11 @@ namespace SpanCoder.Shell
                 {
                     RebuildTabsUI(pane);
                 }
+            }
+
+            if (!_editorPanes.Any(p => p.OpenDocuments.Any(d => d.Id == closedDocId)))
+            {
+                NotifyEngineDocumentClosed(closedDocId);
             }
 
             UpdateEditMenuState();
@@ -554,13 +611,12 @@ namespace SpanCoder.Shell
             if (_activePane.ActiveDocument != null)
             {
                 var originalDoc = _activePane.ActiveDocument;
-                var copiedDoc = new OpenDocument(originalDoc.Id, originalDoc.FilePath, originalDoc.Document)
+                var copiedDoc = new OpenDocument(originalDoc.SharedState)
                 {
                     CaretLine = originalDoc.CaretLine,
                     CaretCol = originalDoc.CaretCol,
                     ScrollX = originalDoc.ScrollX,
-                    ScrollY = originalDoc.ScrollY,
-                    IsDirty = originalDoc.IsDirty
+                    ScrollY = originalDoc.ScrollY
                 };
                 newPane.OpenDocuments.Add(copiedDoc);
                 newPane.ActiveDocument = copiedDoc;
@@ -798,6 +854,10 @@ namespace SpanCoder.Shell
                         {
                             canvas.ActiveLineGitBlame = blameText;
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
                     }
                     catch (Exception ex)
                     {
@@ -1045,112 +1105,152 @@ namespace SpanCoder.Shell
             bool caseSensitive,
             bool wholeWord = false,
             bool useRegex = false,
-            string? fileFilter = null)
+            string? fileFilter = null,
+            CancellationToken cancellationToken = default)
         {
-            if (string.IsNullOrEmpty(findText)) return 0;
+            if (string.IsNullOrEmpty(findText) || _isWindowClosed) return 0;
 
-            string? wsPath = WorkspaceRootPath;
-            if (string.IsNullOrEmpty(wsPath)) return 0;
-
-            string scanRoot = File.Exists(wsPath) ? (Path.GetDirectoryName(wsPath) ?? wsPath) : wsPath;
-
-            string basePattern = useRegex ? findText : System.Text.RegularExpressions.Regex.Escape(findText);
-            string pattern = wholeWord ? $@"\b(?:{basePattern})\b" : basePattern;
-            var regexOptions = System.Text.RegularExpressions.RegexOptions.Multiline;
-            if (!caseSensitive)
-            {
-                regexOptions |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
-            }
-
-            System.Text.RegularExpressions.Regex regex;
+            CancellationTokenSource? linkedCts = null;
             try
             {
-                regex = new System.Text.RegularExpressions.Regex(pattern, regexOptions);
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(WindowClosingToken, cancellationToken);
             }
-            catch (ArgumentException ex)
+            catch (ObjectDisposedException)
             {
-                SpanCoderDiagnostics.LogWarning($"[ShellWindow] Invalid replace regex '{pattern}': {ex.Message}");
                 return 0;
             }
 
-            int totalReplaced = 0;
-            try
+            using (linkedCts)
             {
-                bool searchAsRegex = useRegex || wholeWord;
-                var searchEngine = new Glacier.Grep.SearchEngine(scanRoot);
-                var results = await searchEngine.SearchAsync(pattern, isRegex: searchAsRegex, caseSensitive: caseSensitive);
+                CancellationToken ct = linkedCts.Token;
+                if (ct.IsCancellationRequested) return 0;
 
-                if (!string.IsNullOrWhiteSpace(fileFilter))
+                string? wsPath = WorkspaceRootPath;
+                if (string.IsNullOrEmpty(wsPath)) return 0;
+
+                string scanRoot = File.Exists(wsPath) ? (Path.GetDirectoryName(wsPath) ?? wsPath) : wsPath;
+
+                string basePattern = useRegex ? findText : System.Text.RegularExpressions.Regex.Escape(findText);
+                string pattern = wholeWord ? $@"\b(?:{basePattern})\b" : basePattern;
+                var regexOptions = System.Text.RegularExpressions.RegexOptions.Multiline;
+                if (!caseSensitive)
                 {
-                    string[] filters = fileFilter.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                    var inclusions = filters.Where(f => !f.StartsWith("!")).ToList();
-                    var exclusions = filters.Where(f => f.StartsWith("!")).Select(f => f.Substring(1)).ToList();
-
-                    results = results.Where(r =>
-                    {
-                        string fileName = Path.GetFileName(r.FilePath);
-                        if (inclusions.Count > 0)
-                        {
-                            bool included = inclusions.Any(inc =>
-                                System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(inc, fileName, ignoreCase: true));
-                            if (!included) return false;
-                        }
-                        if (exclusions.Count > 0)
-                        {
-                            bool excluded = exclusions.Any(exc =>
-                                System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(exc, fileName, ignoreCase: true) ||
-                                r.FilePath.Contains(exc.Replace("*", "").Replace("\\", "/"), StringComparison.OrdinalIgnoreCase));
-                            if (excluded) return false;
-                        }
-                        return true;
-                    }).ToList();
+                    regexOptions |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
                 }
 
-                var fileGroups = results.GroupBy(r => Path.GetFullPath(Path.Combine(scanRoot, r.FilePath)));
-                foreach (var group in fileGroups)
+                System.Text.RegularExpressions.Regex regex;
+                try
                 {
-                    string fullPath = group.Key;
-                    var openDocs = _editorPanes
-                        .SelectMany(p => p.OpenDocuments)
-                        .Where(d => string.Equals(d.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))
-                        .ToList();
+                    regex = new System.Text.RegularExpressions.Regex(pattern, regexOptions);
+                }
+                catch (ArgumentException ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[ShellWindow] Invalid replace regex '{pattern}': {ex.Message}");
+                    return 0;
+                }
 
-                    if (openDocs.Count > 0)
+                int totalReplaced = 0;
+                try
+                {
+                    ct.ThrowIfCancellationRequested();
+                    bool searchAsRegex = useRegex || wholeWord;
+                    var searchEngine = new Glacier.Grep.SearchEngine(scanRoot);
+                    var results = await searchEngine.SearchAsync(pattern, isRegex: searchAsRegex, caseSensitive: caseSensitive);
+                    ct.ThrowIfCancellationRequested();
+
+                    if (!string.IsNullOrWhiteSpace(fileFilter))
                     {
-                        var primaryDoc = openDocs[0];
-                        string content = GetDocumentText(primaryDoc.Document);
-                        int matchCount = regex.Matches(content).Count;
-                        if (matchCount == 0) continue;
+                        string[] filters = fileFilter.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                        var inclusions = filters.Where(f => !f.StartsWith("!")).ToList();
+                        var exclusions = filters.Where(f => f.StartsWith("!")).Select(f => f.Substring(1)).ToList();
 
-                        string newContent = regex.Replace(content, replaceText);
-                        if (_engine != null)
+                        results = results.Where(r =>
                         {
-                            ReplaceDocumentText(primaryDoc.Id, newContent);
-                        }
-                        if (File.Exists(fullPath))
-                        {
-                            await File.WriteAllTextAsync(fullPath, newContent, System.Text.Encoding.UTF8);
-                        }
-                        totalReplaced += matchCount;
+                            string fileName = Path.GetFileName(r.FilePath);
+                            if (inclusions.Count > 0)
+                            {
+                                bool included = inclusions.Any(inc =>
+                                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(inc, fileName, ignoreCase: true));
+                                if (!included) return false;
+                            }
+                            if (exclusions.Count > 0)
+                            {
+                                bool excluded = exclusions.Any(exc =>
+                                    System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(exc, fileName, ignoreCase: true) ||
+                                    r.FilePath.Contains(exc.Replace("*", "").Replace("\\", "/"), StringComparison.OrdinalIgnoreCase));
+                                if (excluded) return false;
+                            }
+                            return true;
+                        }).ToList();
                     }
-                    else if (File.Exists(fullPath))
-                    {
-                        string content = await File.ReadAllTextAsync(fullPath);
-                        int matchCount = regex.Matches(content).Count;
-                        if (matchCount == 0) continue;
 
-                        string newContent = regex.Replace(content, replaceText);
-                        await File.WriteAllTextAsync(fullPath, newContent, System.Text.Encoding.UTF8);
-                        totalReplaced += matchCount;
+                    var fileGroups = results.GroupBy(r => Path.GetFullPath(Path.Combine(scanRoot, r.FilePath)));
+                    foreach (var group in fileGroups)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (_isWindowClosed) break;
+
+                        string fullPath = group.Key;
+                        var openDocs = _editorPanes
+                            .SelectMany(p => p.OpenDocuments)
+                            .Where(d => string.Equals(d.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+
+                        if (openDocs.Count > 0)
+                        {
+                            var primaryDoc = openDocs[0];
+                            string content = GetDocumentText(primaryDoc.Document);
+                            int matchCount = regex.Matches(content).Count;
+                            if (matchCount == 0) continue;
+
+                            string newContent = regex.Replace(content, replaceText);
+                            long expectedVersion = primaryDoc.SharedState.CaptureEditVersion();
+                            if (!_isWindowClosed && !ct.IsCancellationRequested && _engine != null)
+                            {
+                                primaryDoc.SharedState.MarkPendingCleanBatch();
+                                ReplaceDocumentText(primaryDoc.Id, newContent);
+                                expectedVersion = primaryDoc.SharedState.CaptureEditVersion();
+                            }
+                            if (File.Exists(fullPath))
+                            {
+                                await AtomicFileWriter.WriteAllTextAsync(fullPath, newContent, ct);
+                                if (!_isWindowClosed && primaryDoc.SharedState.CaptureEditVersion() == expectedVersion)
+                                {
+                                    primaryDoc.IsDirty = false;
+                                    foreach (var pane in _editorPanes)
+                                    {
+                                        if (pane.OpenDocuments.Any(d => d.Id == primaryDoc.Id))
+                                        {
+                                            RebuildTabsUI(pane);
+                                        }
+                                    }
+                                }
+                            }
+                            totalReplaced += matchCount;
+                        }
+                        else if (File.Exists(fullPath))
+                        {
+                            string content = await File.ReadAllTextAsync(fullPath, ct);
+                            int matchCount = regex.Matches(content).Count;
+                            if (matchCount == 0) continue;
+
+                            string newContent = regex.Replace(content, replaceText);
+                            await AtomicFileWriter.WriteAllTextAsync(fullPath, newContent, ct);
+                            totalReplaced += matchCount;
+                        }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                SpanCoderDiagnostics.LogError($"[ShellWindow] ReplaceWorkspaceMatchesAsync error: {ex.Message}");
-            }
+                catch (OperationCanceledException)
+                {
+                    return totalReplaced;
+                }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogError($"[ShellWindow] ReplaceWorkspaceMatchesAsync error: {ex.Message}");
+                }
 
-            return totalReplaced;
+                return totalReplaced;
+            }
         }
 
         public async Task ExecuteCutAsync()
@@ -1292,24 +1392,91 @@ namespace SpanCoder.Shell
             public int CaretColBefore { get; init; }
         }
 
-        public class OpenDocument
+        internal sealed class SharedDocumentState
         {
             public int Id { get; }
             public string FilePath { get; set; }
             public IDocumentView Document { get; set; }
-            public int CaretLine { get; set; }
-            public int CaretCol { get; set; }
-            public double ScrollX { get; set; }
-            public double ScrollY { get; set; }
-            public bool IsDirty { get; set; }
-            internal LinkedList<UndoTransaction> UndoStack { get; } = new();
-            internal LinkedList<UndoTransaction> RedoStack { get; } = new();
+            private bool _isDirty;
+            private long _editVersion;
 
-            public OpenDocument(int id, string filePath, IDocumentView doc)
+            public bool IsDirty
+            {
+                get => _isDirty;
+                set
+                {
+                    _isDirty = value;
+                    if (value)
+                    {
+                        _editVersion++;
+                    }
+                }
+            }
+
+            public long EditVersion => _editVersion;
+            public LinkedList<UndoTransaction> UndoStack { get; } = new();
+            public LinkedList<UndoTransaction> RedoStack { get; } = new();
+            private int _pendingCleanBatchCount;
+
+            public SharedDocumentState(int id, string filePath, IDocumentView doc)
             {
                 Id = id;
                 FilePath = filePath;
                 Document = doc;
+            }
+
+            public long CaptureEditVersion() => _editVersion;
+
+            public void MarkEdit() => _editVersion++;
+
+            public void MarkPendingCleanBatch() => _pendingCleanBatchCount++;
+
+            public bool ConsumePendingCleanBatch()
+            {
+                if (_pendingCleanBatchCount > 0)
+                {
+                    _pendingCleanBatchCount--;
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        public class OpenDocument
+        {
+            internal SharedDocumentState SharedState { get; }
+            public int Id => SharedState.Id;
+            public string FilePath
+            {
+                get => SharedState.FilePath;
+                set => SharedState.FilePath = value;
+            }
+            public IDocumentView Document
+            {
+                get => SharedState.Document;
+                set => SharedState.Document = value;
+            }
+            public int CaretLine { get; set; }
+            public int CaretCol { get; set; }
+            public double ScrollX { get; set; }
+            public double ScrollY { get; set; }
+            public bool IsDirty
+            {
+                get => SharedState.IsDirty;
+                set => SharedState.IsDirty = value;
+            }
+            internal LinkedList<UndoTransaction> UndoStack => SharedState.UndoStack;
+            internal LinkedList<UndoTransaction> RedoStack => SharedState.RedoStack;
+
+            public OpenDocument(int id, string filePath, IDocumentView doc)
+                : this(new SharedDocumentState(id, filePath, doc))
+            {
+            }
+
+            internal OpenDocument(SharedDocumentState sharedState)
+            {
+                SharedState = sharedState ?? throw new ArgumentNullException(nameof(sharedState));
             }
         }
 

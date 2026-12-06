@@ -177,9 +177,7 @@ namespace SpanCoder.Engine
                         int offset = header.Offset;
                         if (_documents.TryGetValue(docId, out var doc))
                         {
-                            int line = doc.LineIndex.GetLineIndexFromOffset(offset);
-                            long lineStart = doc.GetLineStart(line);
-                            int character = offset - (int)lineStart;
+                            var (line, character) = doc.GetLineAndColumnFromOffset(offset);
 
                             Task.Run(async () =>
                             {
@@ -204,9 +202,7 @@ namespace SpanCoder.Engine
                         int offset = header.Offset;
                         if (_documents.TryGetValue(docId, out var doc))
                         {
-                            int line = doc.LineIndex.GetLineIndexFromOffset(offset);
-                            long lineStart = doc.GetLineStart(line);
-                            int character = offset - (int)lineStart;
+                            var (line, character) = doc.GetLineAndColumnFromOffset(offset);
 
                             Task.Run(async () =>
                             {
@@ -245,9 +241,7 @@ namespace SpanCoder.Engine
                         int offset = header.Offset;
                         if (_documents.TryGetValue(docId, out var doc))
                         {
-                            int line = doc.LineIndex.GetLineIndexFromOffset(offset);
-                            long lineStart = doc.GetLineStart(line);
-                            int character = offset - (int)lineStart;
+                            var (line, character) = doc.GetLineAndColumnFromOffset(offset);
 
                             Task.Run(async () =>
                             {
@@ -285,9 +279,7 @@ namespace SpanCoder.Engine
                         int offset = header.Offset;
                         if (_documents.TryGetValue(docId, out var doc))
                         {
-                            int line = doc.LineIndex.GetLineIndexFromOffset(offset);
-                            long lineStart = doc.GetLineStart(line);
-                            int character = offset - (int)lineStart;
+                            var (line, character) = doc.GetLineAndColumnFromOffset(offset);
 
                             Task.Run(async () =>
                             {
@@ -311,9 +303,7 @@ namespace SpanCoder.Engine
                         string newName = BinaryMessageSerializer.ParseRenameRequest(message, out int docId, out int offset);
                         if (_documents.TryGetValue(docId, out var doc))
                         {
-                            int line = doc.LineIndex.GetLineIndexFromOffset(offset);
-                            long lineStart = doc.GetLineStart(line);
-                            int character = offset - (int)lineStart;
+                            var (line, character) = doc.GetLineAndColumnFromOffset(offset);
 
                             Task.Run(async () =>
                             {

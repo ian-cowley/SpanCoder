@@ -1,5 +1,8 @@
 using System;
+using System.Buffers;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using Xunit;
 using SpanCoder.Contracts;
 using SpanCoder.Engine;
@@ -660,6 +663,82 @@ namespace SpanCoder.Tests
             // Clean it
             openDoc.IsDirty = false;
             Assert.False(openDoc.IsDirty);
+        }
+
+        [Fact]
+        public async Task Document_ConcurrentMutationsAndReads_AreThreadSafeAndNeverThrow()
+        {
+            const string Initial = "line0\nline1\nline2\nline3\n";
+            using var doc = new Document(1, Initial.AsMemory(), "concurrent.cs");
+            using var cts = new CancellationTokenSource();
+
+            var writerTask = Task.Run(() =>
+            {
+                var rng = new Random(42);
+                const string payload = "var x = 123;\n";
+                for (int i = 0; i < 1200; i++)
+                {
+                    int len = doc.Length;
+                    int pos = len > 0 ? rng.Next(0, len + 1) : 0;
+                    if (i % 4 == 0 && len > 20)
+                    {
+                        int delLen = Math.Min(len - pos, rng.Next(1, 10));
+                        if (delLen > 0)
+                        {
+                            doc.Delete(pos, delLen);
+                        }
+                    }
+                    else
+                    {
+                        doc.Insert(pos, payload.AsSpan());
+                    }
+                }
+            });
+
+            Task RunReader(int seed) => Task.Run(() =>
+            {
+                var rng = new Random(seed);
+                char[] scratch = new char[64];
+                while (!cts.IsCancellationRequested)
+                {
+                    int lines = doc.GetLineCount();
+                    Assert.True(lines >= 1);
+                    int lineIdx = rng.Next(0, lines);
+                    var lineSpan = doc.GetLine(lineIdx, out _, out var rented);
+                    int lineLen = lineSpan.Length;
+                    if (rented != null)
+                    {
+                        ArrayPool<char>.Shared.Return(rented);
+                    }
+                    Assert.True(lineLen >= 0);
+
+                    int totalLen = doc.Length;
+                    if (totalLen > 0)
+                    {
+                        int offset = rng.Next(0, totalLen);
+                        _ = doc.GetTextRange(offset, Math.Min(32, totalLen - offset));
+                        var (line, col) = doc.GetLineAndColumnFromOffset(offset);
+                        Assert.True(line >= 0 && col >= 0);
+                        doc.PieceTable.GetText(0, Math.Min(scratch.Length, totalLen), scratch);
+                    }
+
+                    if (rng.Next(0, 10) == 0)
+                    {
+                        _ = doc.GetFullText();
+                    }
+                }
+            });
+
+            var reader1 = RunReader(101);
+            var reader2 = RunReader(202);
+
+            await writerTask;
+            cts.Cancel();
+            await Task.WhenAll(reader1, reader2);
+
+            string finalText = doc.GetFullText();
+            Assert.Equal(doc.Length, finalText.Length);
+            Assert.True(doc.GetLineCount() >= 1);
         }
     }
 }

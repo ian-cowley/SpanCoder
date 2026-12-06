@@ -223,9 +223,7 @@ namespace SpanCoder.Engine
             {
                 try
                 {
-                    char[] buffer = new char[doc.Length];
-                    doc.PieceTable.GetText(0, doc.Length, buffer);
-                    string text = new string(buffer);
+                    string text = doc.GetFullText();
                     bool alreadyMatchesDisk = false;
                     if (File.Exists(doc.FilePath))
                     {
@@ -282,24 +280,15 @@ namespace SpanCoder.Engine
             }
         }
 
-        private static (int Line, int Character) GetLspPosition(Document doc, int offset)
-        {
-            int clamped = Math.Clamp(offset, 0, doc.Length);
-            int line = doc.LineIndex.GetLineIndexFromOffset(clamped);
-            long lineStart = doc.GetLineStart(line);
-            return (line, (int)(clamped - lineStart));
-        }
+        private static (int Line, int Character) GetLspPosition(Document doc, int offset) =>
+            doc.GetLineAndColumnFromOffset(offset);
 
         private static void NotifyLspFullDocumentPooled(LspClient lspClient, Document doc)
         {
-            char[] rented = ArrayPool<char>.Shared.Rent(Math.Max(1, doc.Length));
+            char[] rented = doc.RentFullText(out int length);
             try
             {
-                if (doc.Length > 0)
-                {
-                    doc.PieceTable.GetText(0, doc.Length, rented);
-                }
-                lspClient.NotifyDidChange(doc.FilePath, rented.AsSpan(0, doc.Length));
+                lspClient.NotifyDidChange(doc.FilePath, rented.AsSpan(0, length));
             }
             finally
             {

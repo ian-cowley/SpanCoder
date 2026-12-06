@@ -340,13 +340,24 @@ namespace SpanCoder.Engine
 
         private static readonly string[] DisallowedDebuggerShellNames =
         {
-            "cmd", "powershell", "pwsh", "sh", "bash", "zsh", "wsl"
+            "cmd", "powershell", "pwsh", "sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "wsl"
         };
 
         private static readonly char[] DisallowedDebuggerChars =
         {
             '&', '|', ';', '$', '`', '>', '<', '(', ')', '"', '\'', '\r', '\n', '\0', '?', '*', '^', '%'
         };
+
+        private static bool IsAllowedDebuggerBinaryName(string? nameWithoutExt)
+        {
+            if (string.IsNullOrWhiteSpace(nameWithoutExt)) return false;
+            foreach (var allowed in AllowedDebuggerNames)
+            {
+                if (nameWithoutExt.Equals(allowed, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
 
         public static bool IsSafeDebuggerPath(string? gdbPath, string? workspaceRoot, out string rejectionReason)
         {
@@ -369,13 +380,10 @@ namespace SpanCoder.Engine
                     ? gdbPath.Substring(0, gdbPath.Length - 4)
                     : gdbPath;
 
-                foreach (var allowed in AllowedDebuggerNames)
+                if (IsAllowedDebuggerBinaryName(bareName))
                 {
-                    if (bareName.Equals(allowed, StringComparison.OrdinalIgnoreCase))
-                    {
-                        rejectionReason = "";
-                        return true;
-                    }
+                    rejectionReason = "";
+                    return true;
                 }
 
                 rejectionReason = $"Debugger command '{gdbPath}' is not in the allowed debugger list.";
@@ -409,14 +417,24 @@ namespace SpanCoder.Engine
                 return false;
             }
 
-            string fileNameNoExt = Path.GetFileNameWithoutExtension(canonicalTarget);
-            foreach (var shellName in DisallowedDebuggerShellNames)
+            string inputNameNoExt = Path.GetFileNameWithoutExtension(gdbPath);
+            string canonicalNameNoExt = Path.GetFileNameWithoutExtension(canonicalTarget);
+            foreach (string candidateName in new[] { inputNameNoExt, canonicalNameNoExt })
             {
-                if (fileNameNoExt.Equals(shellName, StringComparison.OrdinalIgnoreCase))
+                foreach (var shellName in DisallowedDebuggerShellNames)
                 {
-                    rejectionReason = $"Shell executable '{fileNameNoExt}' is not permitted as a debugger.";
-                    return false;
+                    if (candidateName.Equals(shellName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejectionReason = $"Shell executable '{candidateName}' is not permitted as a debugger.";
+                        return false;
+                    }
                 }
+            }
+
+            if (!IsAllowedDebuggerBinaryName(inputNameNoExt) || !IsAllowedDebuggerBinaryName(canonicalNameNoExt))
+            {
+                rejectionReason = $"Debugger executable '{inputNameNoExt}' is not in the allowed debugger list.";
+                return false;
             }
 
             if (!string.IsNullOrWhiteSpace(workspaceRoot))

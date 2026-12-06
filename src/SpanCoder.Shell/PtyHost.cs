@@ -80,39 +80,15 @@ namespace SpanCoder.Shell
 
             try
             {
-                if (_isFallback)
+                if (_fallbackInput != null)
                 {
-                    _fallbackInput?.Write(bytes, offset, count);
-                    _fallbackInput?.Flush();
+                    _fallbackInput.Write(bytes, offset, count);
+                    _fallbackInput.Flush();
                 }
                 else if (_conPtyInputStream != null)
                 {
                     _conPtyInputStream.Write(bytes, offset, count);
                     _conPtyInputStream.Flush();
-                }
-                else
-                {
-                    var unixHandle = _unixMasterHandle;
-                    if (unixHandle != null)
-                    {
-                        bool added = false;
-                        try
-                        {
-                            unixHandle.DangerousAddRef(ref added);
-                            if (!unixHandle.IsClosed && !unixHandle.IsInvalid)
-                            {
-                                int fd = (int)unixHandle.DangerousGetHandle();
-                                fixed (byte* pBytes = &bytes[offset])
-                                {
-                                    write(fd, pBytes, count);
-                                }
-                            }
-                        }
-                        finally
-                        {
-                            if (added) unixHandle.DangerousRelease();
-                        }
-                    }
                 }
             }
             catch (Exception ex)
@@ -168,16 +144,22 @@ namespace SpanCoder.Shell
                 }
             }
 
-            _fallbackInput = _process.StandardInput.BaseStream;
+            StartProcessStreamsAndWait(_process);
+            return true;
+        }
 
-            StartReadLoop(_process.StandardOutput.BaseStream);
-            StartReadLoop(_process.StandardError.BaseStream);
+        private void StartProcessStreamsAndWait(Process process)
+        {
+            _fallbackInput = process.StandardInput.BaseStream;
+
+            StartReadLoop(process.StandardOutput.BaseStream);
+            StartReadLoop(process.StandardError.BaseStream);
 
             Task.Run(async () =>
             {
                 try
                 {
-                    await _process.WaitForExitAsync(_cts?.Token ?? CancellationToken.None);
+                    await process.WaitForExitAsync(_cts?.Token ?? CancellationToken.None);
                     Exited?.Invoke();
                 }
                 catch (OperationCanceledException)
@@ -185,11 +167,9 @@ namespace SpanCoder.Shell
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or ObjectDisposedException)
                 {
-                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Fallback wait exit ended: {ex.Message}");
+                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Process wait exit ended: {ex.Message}");
                 }
             });
-
-            return true;
         }
 
         private void StartReadLoop(Stream stream)
@@ -461,234 +441,84 @@ namespace SpanCoder.Shell
 
         #endregion
 
-        #region Unix PTY
+        #region Unix PTY (Out-of-Process via script; zero fork() in .NET CLR)
 
-        [LibraryImport("libutil", EntryPoint = "forkpty", SetLastError = true)]
-        private static partial int forkpty_linux(out int amaster, IntPtr name, IntPtr termp, IntPtr winp);
-
-        [LibraryImport("libc", EntryPoint = "forkpty", SetLastError = true)]
-        private static partial int forkpty_linux_libc(out int amaster, IntPtr name, IntPtr termp, IntPtr winp);
-
-        [LibraryImport("libSystem.B.dylib", EntryPoint = "forkpty", SetLastError = true)]
-        private static partial int forkpty_macos(out int amaster, IntPtr name, IntPtr termp, IntPtr winp);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct UnixWinSize
+        internal static string FormatPosixShellCommand(string executable, string[] args)
         {
-            public ushort ws_row;
-            public ushort ws_col;
-            public ushort ws_xpixel;
-            public ushort ws_ypixel;
+            static string QuotePosixArg(string value) =>
+                "'" + (value ?? string.Empty).Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+            var sb = new StringBuilder();
+            sb.Append(QuotePosixArg(executable));
+            if (args != null)
+            {
+                foreach (string arg in args)
+                {
+                    sb.Append(' ').Append(QuotePosixArg(arg));
+                }
+            }
+            return sb.ToString();
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct UnixPollFd
+        private bool StartUnixPty(string shellPath, string[] args, string workingDir, int cols, int rows)
         {
-            public int fd;
-            public short events;
-            public short revents;
-        }
+            string scriptPath = File.Exists("/usr/bin/script") ? "/usr/bin/script" : "script";
+            var process = new Process();
+            process.StartInfo.FileName = scriptPath;
+            process.StartInfo.WorkingDirectory = workingDir;
+            process.StartInfo.RedirectStandardInput = true;
+            process.StartInfo.RedirectStandardOutput = true;
+            process.StartInfo.RedirectStandardError = true;
+            process.StartInfo.UseShellExecute = false;
+            process.StartInfo.CreateNoWindow = true;
+            process.StartInfo.Environment["TERM"] = "xterm-256color";
+            process.StartInfo.Environment["COLUMNS"] = Math.Clamp(cols, 1, 1000).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            process.StartInfo.Environment["LINES"] = Math.Clamp(rows, 1, 1000).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-        private const short POLLIN = 0x0001;
-        private const short POLLERR = 0x0008;
-        private const short POLLHUP = 0x0010;
-        private const short POLLNVAL = 0x0020;
-
-        [LibraryImport("libc", EntryPoint = "poll", SetLastError = true)]
-        private static partial int poll_linux(ref UnixPollFd fds, nuint nfds, int timeout);
-
-        [LibraryImport("libSystem.B.dylib", EntryPoint = "poll", SetLastError = true)]
-        private static partial int poll_macos(ref UnixPollFd fds, uint nfds, int timeout);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static unsafe partial int execvp(IntPtr file, IntPtr* argv);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static partial int chdir(IntPtr path);
-
-        [LibraryImport("libc")]
-        private static partial void _exit(int status);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static partial int kill(int pid, int sig);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static partial int waitpid(int pid, out int status, int options);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static unsafe partial int write(int fd, byte* buf, int count);
-
-        [LibraryImport("libc", SetLastError = true)]
-        private static unsafe partial int read(int fd, byte* buf, int count);
-
-        private SafeFileHandle? _unixMasterHandle;
-        private int _unixChildPid = -1;
-
-        private static int ForkUnixPty(out int masterFd, IntPtr winSizePtr)
-        {
-            if (OperatingSystem.IsMacOS())
+            if (OperatingSystem.IsLinux())
             {
-                return forkpty_macos(out masterFd, IntPtr.Zero, IntPtr.Zero, winSizePtr);
+                process.StartInfo.ArgumentList.Add("-q");
+                process.StartInfo.ArgumentList.Add("-f");
+                process.StartInfo.ArgumentList.Add("-e");
+                process.StartInfo.ArgumentList.Add("-c");
+                process.StartInfo.ArgumentList.Add(FormatPosixShellCommand(shellPath, args));
+                process.StartInfo.ArgumentList.Add("/dev/null");
             }
-
-            try
+            else if (OperatingSystem.IsMacOS())
             {
-                return forkpty_linux(out masterFd, IntPtr.Zero, IntPtr.Zero, winSizePtr);
+                process.StartInfo.ArgumentList.Add("-q");
+                process.StartInfo.ArgumentList.Add("/dev/null");
+                process.StartInfo.ArgumentList.Add(shellPath);
+                foreach (string arg in args)
+                {
+                    process.StartInfo.ArgumentList.Add(arg);
+                }
             }
-            catch (DllNotFoundException)
+            else
             {
-                return forkpty_linux_libc(out masterFd, IntPtr.Zero, IntPtr.Zero, winSizePtr);
-            }
-        }
-
-        private unsafe bool StartUnixPty(string shellPath, string[] args, string workingDir, int cols, int rows)
-        {
-            // Pre-marshal all UTF-8 buffers BEFORE forkpty() so the forked child never touches the managed heap or malloc
-            IntPtr nativeWorkDir = Marshal.StringToCoTaskMemUTF8(workingDir);
-            IntPtr nativeShell = Marshal.StringToCoTaskMemUTF8(shellPath);
-            int argvLen = args.Length + 2;
-            IntPtr* nativeArgv = (IntPtr*)NativeMemory.Alloc((nuint)argvLen, (nuint)IntPtr.Size);
-            nativeArgv[0] = nativeShell;
-            for (int i = 0; i < args.Length; i++)
-            {
-                nativeArgv[i + 1] = Marshal.StringToCoTaskMemUTF8(args[i]);
-            }
-            nativeArgv[args.Length + 1] = IntPtr.Zero;
-
-            var winSize = new UnixWinSize
-            {
-                ws_row = (ushort)Math.Clamp(rows, 1, ushort.MaxValue),
-                ws_col = (ushort)Math.Clamp(cols, 1, ushort.MaxValue)
-            };
-
-            int masterFd;
-            int pid;
-
-            try
-            {
-                pid = ForkUnixPty(out masterFd, (IntPtr)(&winSize));
-            }
-            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
-            {
-                SpanCoderDiagnostics.LogWarning($"[PtyHost] Unix forkpty unavailable: {ex.Message}");
-                FreeNativePtyBuffers(nativeWorkDir, nativeArgv, args.Length + 1);
+                process.Dispose();
                 return false;
             }
 
-            if (pid == 0)
+            try
             {
-                // Async-signal-safe syscalls only in forked child
-                chdir(nativeWorkDir);
-                execvp(nativeShell, nativeArgv);
-                _exit(127);
+                if (!process.Start())
+                {
+                    process.Dispose();
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException)
+            {
+                SpanCoderDiagnostics.LogWarning($"[PtyHost] Out-of-process Unix PTY ('{scriptPath}') unavailable: {ex.Message}");
+                process.Dispose();
+                return false;
             }
 
-            FreeNativePtyBuffers(nativeWorkDir, nativeArgv, args.Length + 1);
-
-            if (pid < 0) return false;
-
-            _unixChildPid = pid;
-            var unixHandle = new SafeFileHandle(new IntPtr(masterFd), ownsHandle: true);
-            _unixMasterHandle = unixHandle;
-
-            Task.Run(() =>
-            {
-                byte[] buffer = new byte[4096];
-                bool added = false;
-                try
-                {
-                    unixHandle.DangerousAddRef(ref added);
-
-                    while (!_isDisposed && !(_cts?.IsCancellationRequested ?? true) && !unixHandle.IsClosed && !unixHandle.IsInvalid)
-                    {
-                        int fd = (int)unixHandle.DangerousGetHandle();
-                        var pfd = new UnixPollFd { fd = fd, events = POLLIN, revents = 0 };
-                        int pollRc = OperatingSystem.IsMacOS()
-                            ? poll_macos(ref pfd, 1, 100)
-                            : poll_linux(ref pfd, 1, 100);
-
-                        if (pollRc < 0)
-                        {
-                            int err = Marshal.GetLastPInvokeError();
-                            if (err == 4) continue; // EINTR
-                            break;
-                        }
-                        if (pollRc == 0)
-                        {
-                            continue;
-                        }
-                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0)
-                        {
-                            break;
-                        }
-                        if ((pfd.revents & POLLIN) != 0)
-                        {
-                            int bytesRead;
-                            fixed (byte* pBuf = buffer)
-                            {
-                                bytesRead = read(fd, pBuf, buffer.Length);
-                            }
-                            if (bytesRead <= 0) break;
-                            byte[] chunk = buffer.AsSpan(0, bytesRead).ToArray();
-                            DataReceived?.Invoke(chunk, bytesRead);
-                        }
-                        else if ((pfd.revents & POLLHUP) != 0)
-                        {
-                            break;
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-                {
-                    SpanCoderDiagnostics.LogDebug($"[PtyHost] Unix PTY read loop closed: {ex.Message}");
-                }
-                catch (Exception ex)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[PtyHost] Unix PTY read loop unexpected error: {ex.Message}");
-                }
-                finally
-                {
-                    if (added)
-                    {
-                        unixHandle.DangerousRelease();
-                    }
-                    ReapUnixChild(sendSigKill: false);
-                    Exited?.Invoke();
-                }
-            });
-
+            _isFallback = false;
+            _process = process;
+            StartProcessStreamsAndWait(process);
             return true;
-        }
-
-        private void ReapUnixChild(bool sendSigKill)
-        {
-            int pid = Interlocked.Exchange(ref _unixChildPid, -1);
-            if (pid <= 0) return;
-
-            if (sendSigKill)
-            {
-                kill(pid, 9);
-            }
-
-            // Blocking waitpid (options = 0) prevents zombie processes; retry on EINTR (4)
-            while (waitpid(pid, out _, 0) < 0)
-            {
-                int err = Marshal.GetLastPInvokeError();
-                if (err != 4) break;
-            }
-        }
-
-        private static unsafe void FreeNativePtyBuffers(IntPtr workDir, IntPtr* argv, int count)
-        {
-            if (workDir != IntPtr.Zero) Marshal.FreeCoTaskMem(workDir);
-            for (int i = 0; i < count; i++)
-            {
-                if (argv[i] != IntPtr.Zero) Marshal.FreeCoTaskMem(argv[i]);
-            }
-            NativeMemory.Free(argv);
         }
 
         #endregion
@@ -703,21 +533,20 @@ namespace SpanCoder.Shell
 
             try
             {
-                if (_isFallback)
+                if (_process != null)
                 {
                     _fallbackInput?.Dispose();
-                    if (_process != null && !_process.HasExited)
+                    _fallbackInput = null;
+                    if (!_process.HasExited)
                     {
-                        _process.Kill();
+                        _process.Kill(entireProcessTree: true);
                     }
-                    _process?.Dispose();
+                    _process.Dispose();
+                    _process = null;
                 }
                 else
                 {
                     CleanupConPtyHandles();
-                    ReapUnixChild(sendSigKill: true);
-                    _unixMasterHandle?.Dispose();
-                    _unixMasterHandle = null;
                 }
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or Win32Exception or ObjectDisposedException)

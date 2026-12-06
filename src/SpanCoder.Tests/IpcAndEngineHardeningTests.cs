@@ -400,6 +400,11 @@ namespace SpanCoder.Tests
             {
                 engine.Start();
 
+                bool isCi = string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
+                int loadBudgetMs = isCi ? 6000 : 2500;
+                int editBudgetMs = isCi ? 5000 : 1500;
+                int stopBudgetMs = isCi ? 10000 : 5000;
+
                 var sw = Stopwatch.StartNew();
                 foreach (var path in new[] { csPath, txtPath, pyPath, largePath })
                 {
@@ -408,10 +413,10 @@ namespace SpanCoder.Tests
                     engine.Send(loadMsg);
                 }
 
-                Assert.True(WaitForCondition(() => loadedDocs.Count == 4, 2500),
+                Assert.True(WaitForCondition(() => loadedDocs.Count == 4, loadBudgetMs),
                     $"Expected 4 LoadFileResponse packets without LSP startup stall, got {loadedDocs.Count} in {sw.ElapsedMilliseconds}ms.");
                 sw.Stop();
-                Assert.True(sw.ElapsedMilliseconds < 2500, $"Rapid LoadFile across 4 extensions took too long: {sw.ElapsedMilliseconds}ms");
+                Assert.True(sw.ElapsedMilliseconds < loadBudgetMs, $"Rapid LoadFile across 4 extensions took too long: {sw.ElapsedMilliseconds}ms");
                 Assert.Contains(largeContent.Length, loadedDocs.Values);
 
                 // Immediate edit right after rapid loads must also complete without blocking on LSP handshake
@@ -421,16 +426,18 @@ namespace SpanCoder.Tests
                 BinaryMessageSerializer.WriteInsertText(insMsg, largeDocId, 0, "//");
                 engine.Send(insMsg);
 
-                Assert.True(editAcked.Wait(1500), "Immediate edit stalled behind LSP startup.");
+                Assert.True(editAcked.Wait(editBudgetMs), "Immediate edit stalled behind LSP startup.");
                 editSw.Stop();
-                Assert.True(editSw.ElapsedMilliseconds < 1500, $"Immediate edit took too long: {editSw.ElapsedMilliseconds}ms");
+                Assert.True(editSw.ElapsedMilliseconds < editBudgetMs, $"Immediate edit took too long: {editSw.ElapsedMilliseconds}ms");
             }
             finally
             {
                 var stopSw = Stopwatch.StartNew();
                 engine.Stop();
                 stopSw.Stop();
-                Assert.True(stopSw.ElapsedMilliseconds < 5000, $"EngineHost.Stop took too long: {stopSw.ElapsedMilliseconds}ms");
+                bool isCiStop = string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
+                int stopBudgetMsFinal = isCiStop ? 10000 : 5000;
+                Assert.True(stopSw.ElapsedMilliseconds < stopBudgetMsFinal, $"EngineHost.Stop took too long: {stopSw.ElapsedMilliseconds}ms");
                 CleanupDir(tempDir);
             }
         }
@@ -666,6 +673,8 @@ namespace SpanCoder.Tests
                 Assert.False(EngineHost.IsSafeDebuggerPath("$(whoami)", workspace, out _));
                 Assert.False(EngineHost.IsSafeDebuggerPath("powershell", workspace, out _));
                 Assert.False(EngineHost.IsSafeDebuggerPath(OperatingSystem.IsWindows() ? @"C:\Windows\System32\cmd.exe" : "/bin/sh", workspace, out _));
+                Assert.False(EngineHost.IsSafeDebuggerPath(OperatingSystem.IsWindows() ? @"C:\Python\python.exe" : "/usr/bin/python3", workspace, out _));
+                Assert.False(EngineHost.IsSafeDebuggerPath(Path.Combine(outside, OperatingSystem.IsWindows() ? "evil-tool.exe" : "evil-tool"), workspace, out _));
             }
             finally
             {

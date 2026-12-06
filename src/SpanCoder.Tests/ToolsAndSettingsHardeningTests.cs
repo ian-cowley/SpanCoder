@@ -329,5 +329,17 @@ namespace SpanCoder.Tests
             pty.Write(buffer, 4, 0);
             pty.Write("");
         }
+
+        [Fact]
+        public void PtyHost_FormatPosixShellCommand_QuotesSpacesAndSingleQuotesSafely()
+        {
+            string formatted = PtyHost.FormatPosixShellCommand(
+                "/usr/local/bin/my shell",
+                new[] { "-c", "echo 'it works' && ls \"$HOME\" ; id" });
+
+            Assert.Equal(
+                "'/usr/local/bin/my shell' '-c' 'echo '\\''it works'\\'' && ls \"$HOME\" ; id'",
+                formatted);
+        }
     }
 }

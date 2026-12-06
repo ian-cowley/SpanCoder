@@ -30,9 +30,11 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 
-## Log Files
+## Log Files & Python Cache
 *.log
 spancoder.log
+__pycache__/
+*.pyc
 
 ## Mandatory Glacier Zero Secrets Policy
 appsettings*.json

@@ -55,6 +55,18 @@ Inside the IDE, press `Ctrl+Shift+O` to open a folder or `Ctrl+Shift+L` for a `.
 - **Runtime**: .NET 10.0 (`net10.0`) with Avalonia 11.1 (`SkiaSharp` canvas rendering) across Windows (ConPTY + DPAPI), Linux, and macOS (`/dev/ptmx` PTY + AES fallback).
 - **Optional Local Services**: Ollama (`http://localhost:11434`, defaults to `qwen2.5-coder:1.5b` / `qwen2.5-coder:7b`) for offline ghost text, plus external LSP/DAP executables (`clangd`, `jdtls`, `gdb-multiarch`) when used.
 
+## Testing
+
+Run the unit and Avalonia Headless UI test suites (`SpanCoder.Tests`):
+
+```bash
+dotnet test src/SpanCoder.Tests/SpanCoder.Tests.csproj -c Release
+```
+
+For real, non-headless OS desktop UI testing (driving actual window launches, mouse clicks/drags, keystrokes, responsiveness checks, and screenshots), see `tools/SpanCoder.LiveUiRunner/`:
+- **Windows (`SpanCoder.LiveUiRunner.csproj`)**: 54-scenario UIA3 + Win32 `SendInput` runner (`net10.0-windows`).
+- **Linux (`run_linux_live_ui_tests.py`)**: 32-scenario Mutter + Xwayland (`libX11` / `libXtst`) runner.
+
 ## Documentation
 
 - [User Manual](docs/manual.md) — Core editor workflows, shortcuts, workspace, LSP/DAP, terminal, Git, and settings

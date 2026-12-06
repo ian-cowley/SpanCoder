@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -21,7 +22,9 @@ namespace SpanCoder.Shell
 
         public SaveChangesDialog(List<string> items)
         {
+            items ??= new List<string>();
             Title = "Save Changes";
+            AutomationProperties.SetAutomationId(this, "SaveChanges.Window");
             Width = 460;
             Height = 280;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -103,15 +106,28 @@ namespace SpanCoder.Shell
             };
 
             var listStack = new StackPanel { Spacing = 6 };
-            foreach (var item in items)
+            if (items.Count == 0)
             {
-                var itemText = new TextBlock
+                listStack.Children.Add(new TextBlock
                 {
-                    Text = item + "*",
-                    Foreground = new SolidColorBrush(Color.Parse("#D4D4D4")),
-                    FontSize = 13
-                };
-                listStack.Children.Add(itemText);
+                    Text = "(No modified items)",
+                    Foreground = Brushes.Gray,
+                    FontSize = 12,
+                    FontStyle = FontStyle.Italic
+                });
+            }
+            else
+            {
+                foreach (var item in items)
+                {
+                    var itemText = new TextBlock
+                    {
+                        Text = item + "*",
+                        Foreground = new SolidColorBrush(Color.Parse("#D4D4D4")),
+                        FontSize = 13
+                    };
+                    listStack.Children.Add(itemText);
+                }
             }
             listScroll.Content = listStack;
             listBorder.Child = listScroll;
@@ -142,6 +158,7 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            AutomationProperties.SetAutomationId(btnSave, "SaveChanges.SaveButton");
             btnSave.PointerEntered += (s, e) => btnSave.Background = new SolidColorBrush(Color.Parse("#8E82FF"));
             btnSave.PointerExited += (s, e) => btnSave.Background = new SolidColorBrush(Color.Parse("#7C70F2"));
             btnSave.Click += (s, e) => { Result = DialogResult.Save; Close(); };
@@ -162,6 +179,7 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            AutomationProperties.SetAutomationId(btnDontSave, "SaveChanges.DontSaveButton");
             btnDontSave.PointerEntered += (s, e) => btnDontSave.Background = new SolidColorBrush(Color.Parse("#3E3E42"));
             btnDontSave.PointerExited += (s, e) => btnDontSave.Background = new SolidColorBrush(Color.Parse("#2D2D30"));
             btnDontSave.Click += (s, e) => { Result = DialogResult.DontSave; Close(); };
@@ -182,6 +200,7 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            AutomationProperties.SetAutomationId(btnCancel, "SaveChanges.CancelButton");
             btnCancel.PointerEntered += (s, e) => btnCancel.Background = new SolidColorBrush(Color.Parse("#3E3E42"));
             btnCancel.PointerExited += (s, e) => btnCancel.Background = new SolidColorBrush(Color.Parse("#2D2D30"));
             btnCancel.Click += (s, e) => { Result = DialogResult.Cancel; Close(); };
@@ -198,7 +217,7 @@ namespace SpanCoder.Shell
 
             KeyDown += (s, e) =>
             {
-                if (e.Key == Key.Enter)
+                if (e.Key == Key.Enter && e.Source is not Button)
                 {
                     Result = DialogResult.Save;
                     Close();

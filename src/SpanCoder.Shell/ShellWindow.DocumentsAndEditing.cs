@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -95,6 +96,8 @@ namespace SpanCoder.Shell
 
             _activeDocument = openDoc;
             _currentFilePath = openDoc.FilePath;
+            _canvas.ClearSelection();
+            _canvas.ClearExtraCarets();
             _canvas.Document = openDoc.Document;
 
             _canvas.ScrollX = openDoc.ScrollX;
@@ -146,14 +149,26 @@ namespace SpanCoder.Shell
                     }
 
                     System.IO.File.WriteAllText(_activeDocument.FilePath, text);
-                    _activeDocument.IsDirty = false;
+                    int savedDocId = _activeDocument.Id;
+                    foreach (var pane in _editorPanes)
+                    {
+                        bool paneChanged = false;
+                        foreach (var paneDoc in pane.OpenDocuments.Where(d => d.Id == savedDocId))
+                        {
+                            paneDoc.IsDirty = false;
+                            paneChanged = true;
+                        }
+                        if (paneChanged)
+                        {
+                            RebuildTabsUI(pane);
+                        }
+                    }
                     if (_engine != null)
                     {
                         byte[] saveMsg = new byte[BinaryMessageSerializer.HeaderSize];
-                        BinaryMessageSerializer.WriteSaveFile(saveMsg, _activeDocument.Id);
+                        BinaryMessageSerializer.WriteSaveFile(saveMsg, savedDocId);
                         _engine.Send(saveMsg);
                     }
-                    RebuildTabsUI(_activePane);
                     _statusBar.Text = $"File saved: {_activeDocument.FilePath}";
                     _ = RefreshGitStatusAsync();
                     RunLiveUnitTests();
@@ -163,6 +178,116 @@ namespace SpanCoder.Shell
                     _statusBar.Text = $"Failed to save file: {ex.Message}";
                 }
             }
+        }
+
+        private const int MaxUndoHistory = 500;
+        private bool _isApplyingUndoRedo;
+
+        private void RecordUndoTransaction(OpenDocument? openDoc, IDocumentView doc, TextEdit[] forwardEdits, int caretLineBefore, int caretColBefore)
+        {
+            if (_isApplyingUndoRedo || openDoc == null || forwardEdits.Length == 0) return;
+
+            var sortedAsc = forwardEdits.OrderBy(e => e.Offset).ToArray();
+            var inverseEdits = new TextEdit[sortedAsc.Length];
+            int cumulativeDelta = 0;
+
+            for (int i = 0; i < sortedAsc.Length; i++)
+            {
+                var edit = sortedAsc[i];
+                int origOffset = Math.Clamp(edit.Offset, 0, doc.Length);
+                int delLen = Math.Clamp(edit.DeleteLength, 0, doc.Length - origOffset);
+                string removedText = delLen > 0 ? doc.GetTextRange(origOffset, delLen) : "";
+                string insertedText = edit.Text ?? "";
+
+                int postOffset = Math.Max(0, origOffset + cumulativeDelta);
+                inverseEdits[i] = new TextEdit
+                {
+                    Offset = postOffset,
+                    DeleteLength = insertedText.Length,
+                    Text = removedText
+                };
+                cumulativeDelta += insertedText.Length - delLen;
+            }
+
+            var tx = new UndoTransaction
+            {
+                ForwardEdits = forwardEdits,
+                InverseEdits = inverseEdits,
+                CaretLineBefore = caretLineBefore,
+                CaretColBefore = caretColBefore
+            };
+
+            openDoc.UndoStack.AddLast(tx);
+            if (openDoc.UndoStack.Count > MaxUndoHistory)
+            {
+                openDoc.UndoStack.RemoveFirst();
+            }
+            openDoc.RedoStack.Clear();
+        }
+
+        public void PerformUndo()
+        {
+            var doc = _activeDocument;
+            if (doc == null || _engine == null || doc.UndoStack.Count == 0) return;
+
+            var tx = doc.UndoStack.Last!.Value;
+            doc.UndoStack.RemoveLast();
+            doc.RedoStack.AddLast(tx);
+            if (doc.RedoStack.Count > MaxUndoHistory)
+            {
+                doc.RedoStack.RemoveFirst();
+            }
+
+            SendUndoRedoBatch(doc.Id, tx.InverseEdits);
+        }
+
+        public void PerformRedo()
+        {
+            var doc = _activeDocument;
+            if (doc == null || _engine == null || doc.RedoStack.Count == 0) return;
+
+            var tx = doc.RedoStack.Last!.Value;
+            doc.RedoStack.RemoveLast();
+            doc.UndoStack.AddLast(tx);
+            if (doc.UndoStack.Count > MaxUndoHistory)
+            {
+                doc.UndoStack.RemoveFirst();
+            }
+
+            SendUndoRedoBatch(doc.Id, tx.ForwardEdits);
+        }
+
+        private void SendUndoRedoBatch(int docId, TextEdit[] edits)
+        {
+            if (_engine == null || edits.Length == 0) return;
+            _isApplyingUndoRedo = true;
+            try
+            {
+                SendBatchEditToEngine(docId, edits);
+            }
+            finally
+            {
+                _isApplyingUndoRedo = false;
+            }
+        }
+
+        private void SendBatchEditToEngine(int docId, TextEdit[] edits)
+        {
+            if (_engine == null) return;
+            int textEditsBytes = 0;
+            foreach (var edit in edits)
+            {
+                textEditsBytes += sizeof(int) * 3;
+                if (edit.Text != null)
+                {
+                    textEditsBytes += edit.Text.Length * sizeof(char);
+                }
+            }
+            byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + textEditsBytes];
+            int len = BinaryMessageSerializer.WriteBatchEditRequest(buffer, docId, edits);
+            byte[] finalBuffer = new byte[len];
+            Array.Copy(buffer, 0, finalBuffer, 0, len);
+            _engine.Send(finalBuffer);
         }
 
         private void ReplaceDocumentText(int docId, string newText)
@@ -176,11 +301,9 @@ namespace SpanCoder.Shell
                 new TextEdit { Offset = 0, DeleteLength = doc.Length, Text = newText }
             };
 
-            byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + sizeof(int) * 3 + newText.Length * sizeof(char)];
-            int len = BinaryMessageSerializer.WriteBatchEditRequest(buffer, docId, edits);
-            byte[] finalBuffer = new byte[len];
-            Array.Copy(buffer, 0, finalBuffer, 0, len);
-            _engine.Send(finalBuffer);
+            var openDoc = _editorPanes.SelectMany(p => p.OpenDocuments).FirstOrDefault(d => d.Id == docId);
+            RecordUndoTransaction(openDoc, doc, edits, _canvas.CaretLine, _canvas.CaretCol);
+            SendBatchEditToEngine(docId, edits);
         }
 
         public async Task FormatActiveDocumentAsync()
@@ -308,7 +431,7 @@ namespace SpanCoder.Shell
             SpanCoderDiagnostics.LogInformation($"[RebuildTabsUI] pane.OpenDocuments.Count={pane.OpenDocuments.Count}");
             foreach (var doc in pane.OpenDocuments)
             {
-                var tabBorder = new Border
+                var tabBorder = new AccessibleBorder
                 {
                     Background = doc == pane.ActiveDocument ? new SolidColorBrush(Color.Parse("#1E1E1E")) : new SolidColorBrush(Color.Parse("#2D2D2D")),
                     BorderBrush = new SolidColorBrush(Color.Parse("#3D3D3D")),
@@ -318,9 +441,12 @@ namespace SpanCoder.Shell
                 };
 
                 var tabContent = new StackPanel { Orientation = Orientation.Horizontal };
+                string fileName = System.IO.Path.GetFileName(doc.FilePath);
                 string tabName = doc.FilePath.StartsWith("extension://") 
                     ? "Extension: " + doc.FilePath.Substring("extension://".Length)
-                    : System.IO.Path.GetFileName(doc.FilePath);
+                    : fileName;
+                AutomationProperties.SetAutomationId(tabBorder, $"Editor.Tab.{fileName}");
+                AutomationProperties.SetName(tabBorder, tabName);
                 var nameLabel = new TextBlock
                 {
                     Text = tabName + (doc.IsDirty ? "*" : ""),
@@ -332,7 +458,7 @@ namespace SpanCoder.Shell
 
                 var closeButton = new Button
                 {
-                    Content = "Ã—",
+                    Content = "\u00D7",
                     Background = Brushes.Transparent,
                     BorderBrush = Brushes.Transparent,
                     Foreground = Brushes.Gray,
@@ -341,6 +467,8 @@ namespace SpanCoder.Shell
                     FontSize = 12,
                     Focusable = false
                 };
+                AutomationProperties.SetAutomationId(closeButton, $"Editor.TabClose.{fileName}");
+                AutomationProperties.SetName(closeButton, $"Close {tabName}");
                 closeButton.PointerEntered += (s, e) => closeButton.Foreground = Brushes.Red;
                 closeButton.PointerExited += (s, e) => closeButton.Foreground = Brushes.Gray;
                 
@@ -358,6 +486,7 @@ namespace SpanCoder.Shell
                 {
                     SetActivePane(pane);
                     SwitchToDocument(localDoc);
+                    pane.Canvas.Focus();
                     e.Handled = true;
                 };
 
@@ -392,6 +521,7 @@ namespace SpanCoder.Shell
             if (_debugToolbar.Parent is Grid oldDebugGrid) oldDebugGrid.Children.Remove(_debugToolbar);
 
             _activePane = pane;
+            _currentFilePath = _activePane.ActiveDocument?.FilePath ?? "Untitled";
             _activePane.Border.BorderBrush = new SolidColorBrush(Color.Parse("#007ACC"));
 
             pane.EditorGrid.Children.Add(_autocompleteBorder);
@@ -429,7 +559,8 @@ namespace SpanCoder.Shell
                     CaretLine = originalDoc.CaretLine,
                     CaretCol = originalDoc.CaretCol,
                     ScrollX = originalDoc.ScrollX,
-                    ScrollY = originalDoc.ScrollY
+                    ScrollY = originalDoc.ScrollY,
+                    IsDirty = originalDoc.IsDirty
                 };
                 newPane.OpenDocuments.Add(copiedDoc);
                 newPane.ActiveDocument = copiedDoc;
@@ -568,6 +699,13 @@ namespace SpanCoder.Shell
             canvas.TextInputReceived += (offset, text) =>
             {
                 if (canvas.Document == null || _engine == null) return;
+                RecordUndoTransaction(
+                    pane.ActiveDocument,
+                    canvas.Document,
+                    new[] { new TextEdit { Offset = offset, DeleteLength = 0, Text = text } },
+                    canvas.CaretLine,
+                    canvas.CaretCol);
+
                 byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
                 BinaryMessageSerializer.WriteInsertText(buffer, canvas.Document.Id, offset, text);
                 _engine.Send(buffer);
@@ -584,6 +722,13 @@ namespace SpanCoder.Shell
             canvas.TextDeleteReceived += (offset, len) =>
             {
                 if (canvas.Document == null || _engine == null) return;
+                RecordUndoTransaction(
+                    pane.ActiveDocument,
+                    canvas.Document,
+                    new[] { new TextEdit { Offset = offset, DeleteLength = len, Text = "" } },
+                    canvas.CaretLine,
+                    canvas.CaretCol);
+
                 byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4];
                 BinaryMessageSerializer.WriteDeleteText(buffer, canvas.Document.Id, offset, len);
                 _engine.Send(buffer);
@@ -601,21 +746,19 @@ namespace SpanCoder.Shell
             {
                 LogHelper.Log($"[ShellWindow] canvas.BatchEditReceived: editsCount={edits.Length}");
                 if (canvas.Document == null || _engine == null) return;
-                int textEditsBytes = 0;
-                foreach (var edit in edits)
-                {
-                    textEditsBytes += sizeof(int) * 3;
-                    if (edit.Text != null)
-                    {
-                        textEditsBytes += edit.Text.Length * sizeof(char);
-                    }
-                }
-                byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + sizeof(int) + textEditsBytes];
-                int len = BinaryMessageSerializer.WriteBatchEditRequest(buffer, canvas.Document.Id, edits);
-                byte[] finalBuffer = new byte[len];
-                Array.Copy(buffer, 0, finalBuffer, 0, len);
-                LogHelper.Log($"[ShellWindow] canvas.BatchEditReceived: Sending BatchEditRequest ({finalBuffer.Length} bytes) to engine");
-                _engine.Send(finalBuffer);
+                RecordUndoTransaction(pane.ActiveDocument, canvas.Document, edits, canvas.CaretLine, canvas.CaretCol);
+                SendBatchEditToEngine(canvas.Document.Id, edits);
+            };
+
+            canvas.UndoRequested += () =>
+            {
+                SetActivePane(pane);
+                PerformUndo();
+            };
+            canvas.RedoRequested += () =>
+            {
+                SetActivePane(pane);
+                PerformRedo();
             };
 
             canvas.CaretMoved += () =>
@@ -803,6 +946,20 @@ namespace SpanCoder.Shell
         }
 
 
+        [Command("Edit.Undo", "Undo", "Edit", "Ctrl+Z")]
+        [MenuItem("Edit.Undo", "Edit/Undo", 1)]
+        public static void UndoCommand(ShellWindow window)
+        {
+            window.PerformUndo();
+        }
+
+        [Command("Edit.Redo", "Redo", "Edit", "Ctrl+Y")]
+        [MenuItem("Edit.Redo", "Edit/Redo", 2)]
+        public static void RedoCommand(ShellWindow window)
+        {
+            window.PerformRedo();
+        }
+
         [Command("Edit.Cut", "Cut", "Edit", "Ctrl+X")]
         [MenuItem("Edit.Cut", "Edit/Cut", 10)]
         public static void CutCommand(ShellWindow window)
@@ -879,61 +1036,121 @@ namespace SpanCoder.Shell
             return (string.IsNullOrEmpty(sel) || sel.Contains('\n') || sel.Contains('\r')) ? null : sel;
         }
 
-        public void ReplaceWorkspaceMatches(string findText, string replaceText, bool caseSensitive)
-        {
-            string? wsPath = WorkspaceRootPath;
-            if (string.IsNullOrEmpty(wsPath)) return;
+        public void ReplaceWorkspaceMatches(string findText, string replaceText, bool caseSensitive) =>
+            _ = ReplaceWorkspaceMatchesAsync(findText, replaceText, caseSensitive);
 
-            string scanRoot = wsPath;
-            if (File.Exists(wsPath))
+        public async Task<int> ReplaceWorkspaceMatchesAsync(
+            string findText,
+            string replaceText,
+            bool caseSensitive,
+            bool wholeWord = false,
+            bool useRegex = false,
+            string? fileFilter = null)
+        {
+            if (string.IsNullOrEmpty(findText)) return 0;
+
+            string? wsPath = WorkspaceRootPath;
+            if (string.IsNullOrEmpty(wsPath)) return 0;
+
+            string scanRoot = File.Exists(wsPath) ? (Path.GetDirectoryName(wsPath) ?? wsPath) : wsPath;
+
+            string basePattern = useRegex ? findText : System.Text.RegularExpressions.Regex.Escape(findText);
+            string pattern = wholeWord ? $@"\b(?:{basePattern})\b" : basePattern;
+            var regexOptions = System.Text.RegularExpressions.RegexOptions.Multiline;
+            if (!caseSensitive)
             {
-                scanRoot = Path.GetDirectoryName(wsPath) ?? wsPath;
+                regexOptions |= System.Text.RegularExpressions.RegexOptions.IgnoreCase;
             }
 
+            System.Text.RegularExpressions.Regex regex;
             try
             {
+                regex = new System.Text.RegularExpressions.Regex(pattern, regexOptions);
+            }
+            catch (ArgumentException ex)
+            {
+                SpanCoderDiagnostics.LogWarning($"[ShellWindow] Invalid replace regex '{pattern}': {ex.Message}");
+                return 0;
+            }
+
+            int totalReplaced = 0;
+            try
+            {
+                bool searchAsRegex = useRegex || wholeWord;
                 var searchEngine = new Glacier.Grep.SearchEngine(scanRoot);
-                var results = searchEngine.SearchAsync(findText, caseSensitive: caseSensitive)
-                    .GetAwaiter().GetResult();
+                var results = await searchEngine.SearchAsync(pattern, isRegex: searchAsRegex, caseSensitive: caseSensitive);
+
+                if (!string.IsNullOrWhiteSpace(fileFilter))
+                {
+                    string[] filters = fileFilter.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    var inclusions = filters.Where(f => !f.StartsWith("!")).ToList();
+                    var exclusions = filters.Where(f => f.StartsWith("!")).Select(f => f.Substring(1)).ToList();
+
+                    results = results.Where(r =>
+                    {
+                        string fileName = Path.GetFileName(r.FilePath);
+                        if (inclusions.Count > 0)
+                        {
+                            bool included = inclusions.Any(inc =>
+                                System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(inc, fileName, ignoreCase: true));
+                            if (!included) return false;
+                        }
+                        if (exclusions.Count > 0)
+                        {
+                            bool excluded = exclusions.Any(exc =>
+                                System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(exc, fileName, ignoreCase: true) ||
+                                r.FilePath.Contains(exc.Replace("*", "").Replace("\\", "/"), StringComparison.OrdinalIgnoreCase));
+                            if (excluded) return false;
+                        }
+                        return true;
+                    }).ToList();
+                }
 
                 var fileGroups = results.GroupBy(r => Path.GetFullPath(Path.Combine(scanRoot, r.FilePath)));
-
                 foreach (var group in fileGroups)
                 {
                     string fullPath = group.Key;
-                    var panesWithDoc = _editorPanes.Where(p => p.OpenDocuments.Any(d => string.Equals(d.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))).ToList();
+                    var openDocs = _editorPanes
+                        .SelectMany(p => p.OpenDocuments)
+                        .Where(d => string.Equals(d.FilePath, fullPath, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
 
-                    if (panesWithDoc.Count > 0)
+                    if (openDocs.Count > 0)
                     {
-                        foreach (var pane in panesWithDoc)
+                        var primaryDoc = openDocs[0];
+                        string content = GetDocumentText(primaryDoc.Document);
+                        int matchCount = regex.Matches(content).Count;
+                        if (matchCount == 0) continue;
+
+                        string newContent = regex.Replace(content, replaceText);
+                        if (_engine != null)
                         {
-                            pane.Canvas.ReplaceAllMatches(replaceText);
+                            ReplaceDocumentText(primaryDoc.Id, newContent);
                         }
-                    }
-                    else
-                    {
                         if (File.Exists(fullPath))
                         {
-                            string content = File.ReadAllText(fullPath);
-                            string newContent;
-                            if (caseSensitive)
-                            {
-                                newContent = content.Replace(findText, replaceText);
-                            }
-                            else
-                            {
-                                string escapedFind = System.Text.RegularExpressions.Regex.Escape(findText);
-                                newContent = System.Text.RegularExpressions.Regex.Replace(content, escapedFind, replaceText, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                            }
-                            File.WriteAllText(fullPath, newContent, System.Text.Encoding.UTF8);
+                            await File.WriteAllTextAsync(fullPath, newContent, System.Text.Encoding.UTF8);
                         }
+                        totalReplaced += matchCount;
+                    }
+                    else if (File.Exists(fullPath))
+                    {
+                        string content = await File.ReadAllTextAsync(fullPath);
+                        int matchCount = regex.Matches(content).Count;
+                        if (matchCount == 0) continue;
+
+                        string newContent = regex.Replace(content, replaceText);
+                        await File.WriteAllTextAsync(fullPath, newContent, System.Text.Encoding.UTF8);
+                        totalReplaced += matchCount;
                     }
                 }
             }
             catch (Exception ex)
             {
-                SpanCoderDiagnostics.LogError($"[ShellWindow] ReplaceWorkspaceMatches error: {ex.Message}");
+                SpanCoderDiagnostics.LogError($"[ShellWindow] ReplaceWorkspaceMatchesAsync error: {ex.Message}");
             }
+
+            return totalReplaced;
         }
 
         public async Task ExecuteCutAsync()
@@ -953,6 +1170,13 @@ namespace SpanCoder.Shell
                 {
                     SpanCoderDiagnostics.LogError($"[ShellWindow] Cut Clipboard error: {ex.Message}");
                 }
+
+                RecordUndoTransaction(
+                    _activeDocument,
+                    _canvas.Document,
+                    new[] { new TextEdit { Offset = start, DeleteLength = len, Text = "" } },
+                    _canvas.CaretLine,
+                    _canvas.CaretCol);
 
                 byte[] buffer = new byte[BinaryMessageSerializer.HeaderSize + 4];
                 BinaryMessageSerializer.WriteDeleteText(buffer, _canvas.Document.Id, start, len);
@@ -993,17 +1217,19 @@ namespace SpanCoder.Shell
                     bool hasSel = _canvas.HasSelection(out int start, out int len);
                     if (hasSel)
                     {
-                        byte[] delBuf = new byte[BinaryMessageSerializer.HeaderSize + 4];
-                        BinaryMessageSerializer.WriteDeleteText(delBuf, _canvas.Document.Id, start, len);
-                        _engine.Send(delBuf);
-                        
-                        byte[] insBuf = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
-                        BinaryMessageSerializer.WriteInsertText(insBuf, _canvas.Document.Id, start, text);
-                        _engine.Send(insBuf);
+                        var edits = new[] { new TextEdit { Offset = start, DeleteLength = len, Text = text } };
+                        RecordUndoTransaction(_activeDocument, _canvas.Document, edits, _canvas.CaretLine, _canvas.CaretCol);
+                        SendBatchEditToEngine(_canvas.Document.Id, edits);
                     }
                     else
                     {
                         int offset = _canvas.GetCaretAbsoluteOffset();
+                        RecordUndoTransaction(
+                            _activeDocument,
+                            _canvas.Document,
+                            new[] { new TextEdit { Offset = offset, DeleteLength = 0, Text = text } },
+                            _canvas.CaretLine,
+                            _canvas.CaretCol);
                         byte[] insBuf = new byte[BinaryMessageSerializer.HeaderSize + 4 + text.Length * 2];
                         BinaryMessageSerializer.WriteInsertText(insBuf, _canvas.Document.Id, offset, text);
                         _engine.Send(insBuf);
@@ -1058,6 +1284,14 @@ namespace SpanCoder.Shell
             CommentHelper.ToggleBlockComment(_canvas, _engine, _canvas.Document.FilePath);
         }
 
+        internal sealed class UndoTransaction
+        {
+            public TextEdit[] ForwardEdits { get; init; } = Array.Empty<TextEdit>();
+            public TextEdit[] InverseEdits { get; init; } = Array.Empty<TextEdit>();
+            public int CaretLineBefore { get; init; }
+            public int CaretColBefore { get; init; }
+        }
+
         public class OpenDocument
         {
             public int Id { get; }
@@ -1068,6 +1302,8 @@ namespace SpanCoder.Shell
             public double ScrollX { get; set; }
             public double ScrollY { get; set; }
             public bool IsDirty { get; set; }
+            internal LinkedList<UndoTransaction> UndoStack { get; } = new();
+            internal LinkedList<UndoTransaction> RedoStack { get; } = new();
 
             public OpenDocument(int id, string filePath, IDocumentView doc)
             {

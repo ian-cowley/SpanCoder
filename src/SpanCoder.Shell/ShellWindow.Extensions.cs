@@ -211,6 +211,7 @@ namespace SpanCoder.Shell
                 {
                     if (control is MenuItem menuItem)
                     {
+                        _pluginMenuItemsWithClickHandler.Remove(menuItem);
                         var parent = menuItem.Parent as ItemsControl;
                         if (parent != null)
                         {
@@ -221,6 +222,20 @@ namespace SpanCoder.Shell
                     else if (control is TabItem tabItem)
                     {
                         _sidebarTabControl.Items.Remove(tabItem);
+                        if (_sidebarTabControl.SelectedIndex < 0 && _sidebarTabControl.Items.Count > 0)
+                        {
+                            _sidebarTabControl.SelectedIndex = 0;
+                        }
+                        UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
+                    }
+                    else if (control is Grid activityGrid && _activityBarPanel.Children.Contains(activityGrid))
+                    {
+                        var btn = activityGrid.Children.OfType<Button>().FirstOrDefault();
+                        if (btn != null) _activityBarButtons.Remove(btn);
+                        var ind = activityGrid.Children.OfType<Border>().FirstOrDefault();
+                        if (ind != null) _activityBarIndicators.Remove(ind);
+                        _activityBarPanel.Children.Remove(activityGrid);
+                        UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
                     }
                     else if (control is Button button)
                     {
@@ -238,6 +253,7 @@ namespace SpanCoder.Shell
             foreach (var key in keysToRemove)
             {
                 _extensionStatusBarItems.Remove(key);
+                _statusBarItemsWithPointerHandlers.Remove(key);
             }
 
             // 2. Remove KeyBindings
@@ -304,6 +320,7 @@ namespace SpanCoder.Shell
 
             ItemsControl currentParent = _mainMenu;
             MenuItem? currentItem = null;
+            bool createdLeaf = false;
 
             for (int i = 0; i < parts.Length; i++)
             {
@@ -313,6 +330,10 @@ namespace SpanCoder.Shell
                 {
                     currentItem = new MenuItem { Header = partName };
                     currentParent.Items.Add(currentItem);
+                    if (i == parts.Length - 1)
+                    {
+                        createdLeaf = true;
+                    }
                 }
                 else
                 {
@@ -323,15 +344,40 @@ namespace SpanCoder.Shell
 
             if (currentItem != null)
             {
-                currentItem.Click += (s, e) =>
+                if (createdLeaf && _pluginMenuItemsWithClickHandler.Add(currentItem))
                 {
-                    OnCommandInvoked(commandId);
-                };
+                    currentItem.Tag = commandId;
+                    currentItem.Click += (s, e) =>
+                    {
+                        if (currentItem.Tag is string cmd && !string.IsNullOrEmpty(cmd))
+                        {
+                            OnCommandInvoked(cmd);
+                        }
+                    };
+                }
 
                 TrackExtensionUiElement(extensionId, currentItem);
 
                 RebuildKeyBindings();
             }
+        }
+
+        private void AttachStatusBarItemPointerHandlers(string itemId, Border border)
+        {
+            if (!_statusBarItemsWithPointerHandlers.Add(itemId))
+            {
+                return;
+            }
+
+            border.PointerEntered += (s, e) => border.Background = new SolidColorBrush(Color.Parse("#3E3E40"));
+            border.PointerExited += (s, e) => border.Background = Brushes.Transparent;
+            border.PointerPressed += (s, e) =>
+            {
+                if (border.Tag is string cmdId && !string.IsNullOrEmpty(cmdId))
+                {
+                    OnCommandInvoked(cmdId);
+                }
+            };
         }
 
         private void RegisterPluginStatusBarItem(string extensionId, StatusBarItemDescriptor item)
@@ -340,6 +386,7 @@ namespace SpanCoder.Shell
             {
                 _statusBarExtensionPanel.Children.Remove(existing);
                 _extensionStatusBarItems.Remove(item.Id);
+                _statusBarItemsWithPointerHandlers.Remove(item.Id);
             }
 
             var textBlock = new TextBlock
@@ -371,15 +418,7 @@ namespace SpanCoder.Shell
             {
                 border.Tag = item.CommandId;
                 border.Cursor = new Cursor(StandardCursorType.Hand);
-                border.PointerEntered += (s, e) => border.Background = new SolidColorBrush(Color.Parse("#3E3E40"));
-                border.PointerExited += (s, e) => border.Background = Brushes.Transparent;
-                border.PointerPressed += (s, e) =>
-                {
-                    if (border.Tag is string cmdId && !string.IsNullOrEmpty(cmdId))
-                    {
-                        OnCommandInvoked(cmdId);
-                    }
-                };
+                AttachStatusBarItemPointerHandlers(item.Id, border);
             }
 
             _extensionStatusBarItems[item.Id] = border;
@@ -406,18 +445,7 @@ namespace SpanCoder.Shell
                 {
                     border.Tag = commandId;
                     border.Cursor = new Cursor(StandardCursorType.Hand);
-                    if (border.Background == null || border.Background == Brushes.Transparent)
-                    {
-                        border.PointerEntered += (s, e) => border.Background = new SolidColorBrush(Color.Parse("#3E3E40"));
-                        border.PointerExited += (s, e) => border.Background = Brushes.Transparent;
-                        border.PointerPressed += (s, e) =>
-                        {
-                            if (border.Tag is string cmdId && !string.IsNullOrEmpty(cmdId))
-                            {
-                                OnCommandInvoked(cmdId);
-                            }
-                        };
-                    }
+                    AttachStatusBarItemPointerHandlers(itemId, border);
                 }
             }
         }
@@ -472,9 +500,85 @@ namespace SpanCoder.Shell
 
             _pluginPanels[panelId] = textBlock;
             _sidebarTabControl.Items.Add(tabItem);
+            AddPluginActivityBarButton(extensionId, tabItem, title);
 
             TrackExtensionUiElement(extensionId, tabItem);
             TrackExtensionPanelId(extensionId, panelId);
+        }
+
+        private void AddPluginActivityBarButton(string extensionId, TabItem tabItem, string tooltipText)
+        {
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+
+            var indicator = new Border
+            {
+                Width = 3,
+                Height = 24,
+                Background = new SolidColorBrush(Color.Parse("#519ABA")),
+                CornerRadius = new CornerRadius(1.5),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsVisible = false
+            };
+            grid.Children.Add(indicator);
+            Grid.SetColumn(indicator, 0);
+            _activityBarIndicators.Add(indicator);
+
+            var button = new Button
+            {
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Width = 40,
+                Height = 40,
+                Padding = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            ToolTip.SetTip(button, string.IsNullOrWhiteSpace(tooltipText) ? "Extension Panel" : tooltipText);
+            button.Click += (s, e) =>
+            {
+                int tabIndex = _sidebarTabControl.Items.IndexOf(tabItem);
+                if (tabIndex < 0) return;
+
+                bool isCollapsed = _sidebarCol.Width.Value <= 50 || !_sidebarTabControl.IsVisible;
+                if (isCollapsed)
+                {
+                    SetSidebarExpanded(true);
+                    _sidebarTabControl.SelectedIndex = tabIndex;
+                }
+                else if (_sidebarTabControl.SelectedIndex == tabIndex)
+                {
+                    SetSidebarExpanded(false);
+                }
+                else
+                {
+                    _sidebarTabControl.SelectedIndex = tabIndex;
+                }
+
+                UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
+            };
+
+            var iconPath = new Avalonia.Controls.Shapes.Path
+            {
+                Width = 20,
+                Height = 20,
+                Data = StreamGeometry.Parse("M19,13 C19,13.55 18.55,14 18,14 H16 V16 C16,16.55 15.55,17 15,17 H13 V19 C13,19.55 12.55,20 12,20 C11.45,20 11,19.55 11,19 V17 H9 C8.45,17 8,16.55 8,16 V14 H6 C5.45,14 5,13.55 5,13 C5,12.45 5.45,12 6,12 H8 V10 C8,9.45 8.45,9 9,9 H11 V7 C11,6.45 11.45,6 12,6 C12.55,6 13,6.45 13,7 V9 H15 C15.55,9 16,9.45 16,10 V12 H18 C18.55,12 19,12.45 19,13 Z"),
+                Fill = new SolidColorBrush(Color.Parse("#858585")),
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            button.Content = iconPath;
+
+            grid.Children.Add(button);
+            Grid.SetColumn(button, 1);
+            _activityBarButtons.Add(button);
+            _activityBarPanel.Children.Add(grid);
+
+            TrackExtensionUiElement(extensionId, grid);
         }
 
         private void UpdatePluginPanelContent(string panelId, string content)
@@ -764,25 +868,25 @@ namespace SpanCoder.Shell
             {
                 readmeText = "Prettier Formatter Extension registers a formatter for JavaScript (.js), JSON (.json), and CSS (.css) files.\n\n" +
                              "Usage:\n" +
-                             "â€¢ Auto-format on save: Enable the 'Format on Save' setting.\n" +
-                             "â€¢ Manual format: Use Alt+Shift+F shortcut or click the Format button in the toolbar.\n\n" +
+                             "\u2022 Auto-format on save: Enable the 'Format on Save' setting.\n" +
+                             "\u2022 Manual format: Use Alt+Shift+F shortcut or click the Format button in the toolbar.\n\n" +
                              "This extension runs out-of-process and communicates with the editor via a local TCP connection.";
             }
             else if (item.Id == "languages-extension")
             {
                 readmeText = "Core Languages Support extension registers rich language configurations for Python (.py), C++ (.cpp), Rust (.rs), and Go (.go).\n\n" +
                              "Features:\n" +
-                             "â€¢ Rich syntax highlighting (keywords, types, string literals).\n" +
-                             "â€¢ Line and block comment toggles.\n" +
-                             "â€¢ Status bar integration and toolbar action buttons ('Run Py', 'Cargo Build').\n\n" +
+                             "\u2022 Rich syntax highlighting (keywords, types, string literals).\n" +
+                             "\u2022 Line and block comment toggles.\n" +
+                             "\u2022 Status bar integration and toolbar action buttons ('Run Py', 'Cargo Build').\n\n" +
                              "When Language Servers (like rust-analyzer, clangd, pylsp) are available on your system PATH, the Engine will automatically launch them to provide IntelliSense, auto-completion, and diagnostics.";
             }
             else if (item.Id == "html-preview")
             {
                 readmeText = "HTML Previewer provides a live, real-time preview of your HTML files directly within the editor.\n\n" +
                              "Usage:\n" +
-                             "â€¢ Click 'Show HTML Preview' from the toolbar, context menu, or command palette.\n" +
-                             "â€¢ The preview tab will open in the main tab area and update live as you edit your HTML code.";
+                             "\u2022 Click 'Show HTML Preview' from the toolbar, context menu, or command palette.\n" +
+                             "\u2022 The preview tab will open in the main tab area and update live as you edit your HTML code.";
             }
             else
             {

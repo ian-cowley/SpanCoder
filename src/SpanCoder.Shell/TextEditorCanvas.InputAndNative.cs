@@ -239,8 +239,11 @@ namespace SpanCoder.Shell
             if (Document == null) return;
 
             bool shiftPressed = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+            bool ctrlPressed = e.KeyModifiers.HasFlag(KeyModifiers.Control);
+            bool altPressed = e.KeyModifiers.HasFlag(KeyModifiers.Alt);
             int prevOffset = GetCaretAbsoluteOffset();
-            bool isNavigationKey = e.Key == Key.Up || e.Key == Key.Down || e.Key == Key.Left || e.Key == Key.Right;
+            bool isNavigationKey = e.Key == Key.Up || e.Key == Key.Down || e.Key == Key.Left || e.Key == Key.Right
+                || e.Key == Key.Home || e.Key == Key.End || e.Key == Key.PageUp || e.Key == Key.PageDown;
 
             if (isNavigationKey)
             {
@@ -260,6 +263,143 @@ namespace SpanCoder.Shell
 
             switch (e.Key)
             {
+                case Key.Z:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        if (shiftPressed)
+                            RedoRequested?.Invoke();
+                        else
+                            UndoRequested?.Invoke();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.Y:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        RedoRequested?.Invoke();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.OemPlus:
+                case Key.Add:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        ZoomIn();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.OemMinus:
+                case Key.Subtract:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        ZoomOut();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.D0:
+                case Key.NumPad0:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        ResetZoom();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.A:
+                    if (ctrlPressed && !altPressed)
+                    {
+                        _extraCarets.Clear();
+                        if (Document.Length > 0)
+                        {
+                            _selectionStartOffset = 0;
+                            _selectionEndOffset = Document.Length;
+                            MoveCaretToOffset(Document.Length);
+                        }
+                        else
+                        {
+                            _selectionStartOffset = -1;
+                            _selectionEndOffset = -1;
+                            MoveCaret(0, 0);
+                        }
+                        InvalidateVisual();
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.Home:
+                    {
+                        if (ctrlPressed)
+                        {
+                            _extraCarets.Clear();
+                            MoveCaret(0, 0);
+                        }
+                        else
+                        {
+                            for (int i = 0; i < _extraCarets.Count; i++)
+                            {
+                                var extra = _extraCarets[i];
+                                long start = Document.GetLineStart(extra.Line);
+                                _extraCarets[i] = new ExtraCaret { Line = extra.Line, Col = 0, AbsoluteOffset = (int)start };
+                            }
+                            MoveCaret(CaretLine, 0);
+                            DeduplicateExtraCarets();
+                        }
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.End:
+                    {
+                        if (ctrlPressed)
+                        {
+                            _extraCarets.Clear();
+                            int lastLine = Math.Max(0, Document.GetLineCount() - 1);
+                            MoveCaret(lastLine, GetLineLength(lastLine));
+                        }
+                        else
+                        {
+                            for (int i = 0; i < _extraCarets.Count; i++)
+                            {
+                                var extra = _extraCarets[i];
+                                int len = GetLineLength(extra.Line);
+                                long start = Document.GetLineStart(extra.Line);
+                                _extraCarets[i] = new ExtraCaret { Line = extra.Line, Col = len, AbsoluteOffset = (int)start + len };
+                            }
+                            MoveCaret(CaretLine, GetLineLength(CaretLine));
+                            DeduplicateExtraCarets();
+                        }
+                        e.Handled = true;
+                    }
+                    break;
+                case Key.PageUp:
+                    MoveCaretByPage(-1);
+                    e.Handled = true;
+                    break;
+                case Key.PageDown:
+                    MoveCaretByPage(1);
+                    e.Handled = true;
+                    break;
+                case Key.Tab:
+                    if (!ctrlPressed && !altPressed)
+                    {
+                        int tabSize = Math.Clamp(SettingsManager.Get<int>("editor.tabSize", 4), 1, 16);
+                        string indent = new string(' ', tabSize);
+                        if (_extraCarets.Count > 0)
+                        {
+                            var editsList = new List<TextEdit>(_extraCarets.Count + 1)
+                            {
+                                new TextEdit { Offset = GetCaretAbsoluteOffset(), DeleteLength = 0, Text = indent }
+                            };
+                            foreach (var extra in _extraCarets)
+                            {
+                                editsList.Add(new TextEdit { Offset = extra.AbsoluteOffset, DeleteLength = 0, Text = indent });
+                            }
+                            BatchEditReceived?.Invoke(editsList.ToArray());
+                        }
+                        else
+                        {
+                            EmitInsertOrReplaceSelection(indent);
+                        }
+                        e.Handled = true;
+                    }
+                    break;
                 case Key.F9:
                     ToggleBreakpoint(CaretLine + 1);
                     e.Handled = true;
@@ -398,6 +538,12 @@ namespace SpanCoder.Shell
                                 BatchEditReceived?.Invoke(editsList.ToArray());
                             }
                         }
+                        else if (HasSelection(out int selStart, out int selLen))
+                        {
+                            _selectionStartOffset = -1;
+                            _selectionEndOffset = -1;
+                            TextDeleteReceived?.Invoke(selStart, selLen);
+                        }
                         else
                         {
                             int offset = GetCaretAbsoluteOffset();
@@ -434,6 +580,12 @@ namespace SpanCoder.Shell
                                 BatchEditReceived?.Invoke(editsList.ToArray());
                             }
                         }
+                        else if (HasSelection(out int selStart, out int selLen))
+                        {
+                            _selectionStartOffset = -1;
+                            _selectionEndOffset = -1;
+                            TextDeleteReceived?.Invoke(selStart, selLen);
+                        }
                         else
                         {
                             int offset = GetCaretAbsoluteOffset();
@@ -465,9 +617,8 @@ namespace SpanCoder.Shell
                         }
                         else
                         {
-                            int offset = GetCaretAbsoluteOffset();
                             string mainWS = GetLeadingWhitespace(CaretLine, CaretCol);
-                            TextInputReceived?.Invoke(offset, "\n" + mainWS);
+                            EmitInsertOrReplaceSelection("\n" + mainWS);
                         }
                         e.Handled = true;
                     }
@@ -517,6 +668,8 @@ namespace SpanCoder.Shell
             }
             if (Document == null || string.IsNullOrEmpty(e.Text) || e.Text == "\r" || e.Text == "\n")
                 return;
+            if (e.Text.Length == 1 && char.IsControl(e.Text[0]) && e.Text[0] != '\t')
+                return;
 
             if (_extraCarets.Count > 0)
             {
@@ -532,9 +685,8 @@ namespace SpanCoder.Shell
             }
             else
             {
-                int offset = GetCaretAbsoluteOffset();
-                LogHelper.Log($"[TextEditorCanvas] OnTextInput: Invoking TextInputReceived with offset={offset}, text='{e.Text}'");
-                TextInputReceived?.Invoke(offset, e.Text);
+                LogHelper.Log($"[TextEditorCanvas] OnTextInput: Invoking insert/replace at offset={GetCaretAbsoluteOffset()}, text='{e.Text}'");
+                EmitInsertOrReplaceSelection(e.Text);
             }
             e.Handled = true;
 
@@ -544,9 +696,62 @@ namespace SpanCoder.Shell
             }
         }
 
+        private void EmitInsertOrReplaceSelection(string text)
+        {
+            if (HasSelection(out int selStart, out int selLen))
+            {
+                _selectionStartOffset = -1;
+                _selectionEndOffset = -1;
+                if (BatchEditReceived != null)
+                {
+                    BatchEditReceived.Invoke(new[]
+                    {
+                        new TextEdit { Offset = selStart, DeleteLength = selLen, Text = text }
+                    });
+                }
+                else
+                {
+                    TextDeleteReceived?.Invoke(selStart, selLen);
+                    TextInputReceived?.Invoke(selStart, text);
+                }
+            }
+            else
+            {
+                TextInputReceived?.Invoke(GetCaretAbsoluteOffset(), text);
+            }
+        }
+
+        private void MoveCaretByPage(int direction)
+        {
+            if (Document == null) return;
+            int pageLines = Math.Max(1, Bounds.Height > 0 && LineHeight > 0 ? (int)(Bounds.Height / LineHeight) : 20);
+            int delta = direction * pageLines;
+            if (_visibleLines.Count > 0)
+            {
+                int currentVisible = _docToVisualLine.Length > CaretLine ? _docToVisualLine[CaretLine] : 0;
+                int targetVisible = Math.Clamp(currentVisible + delta, 0, _visibleLines.Count - 1);
+                var (nl, nc) = ClampToPrintable(_visibleLines[targetVisible], CaretCol);
+                MoveCaret(nl, nc);
+            }
+            else
+            {
+                int lineCount = Math.Max(1, Document.GetLineCount());
+                int targetLine = Math.Clamp(CaretLine + delta, 0, lineCount - 1);
+                var (nl, nc) = ClampToPrintable(targetLine, CaretCol);
+                MoveCaret(nl, nc);
+            }
+        }
+
         protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
         {
             base.OnPointerWheelChanged(e);
+            if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+            {
+                if (e.Delta.Y > 0) ZoomIn();
+                else if (e.Delta.Y < 0) ZoomOut();
+                e.Handled = true;
+                return;
+            }
             double deltaY = -e.Delta.Y * LineHeight * 2;
             double deltaX = -e.Delta.X * CharWidth * 4;
             ScrollRequested?.Invoke(deltaX, deltaY);

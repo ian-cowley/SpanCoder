@@ -18,6 +18,34 @@ namespace SpanCoder.Shell
     public class TerminalLine
     {
         public ObservableCollection<TerminalRun> Runs { get; } = new();
+        private readonly List<NotifyCollectionChangedEventHandler> _handlers = new();
+
+        internal int ActiveSubscriptionCount => _handlers.Count;
+
+        internal void Subscribe(NotifyCollectionChangedEventHandler handler)
+        {
+            Runs.CollectionChanged -= handler;
+            Runs.CollectionChanged += handler;
+            if (!_handlers.Contains(handler))
+            {
+                _handlers.Add(handler);
+            }
+        }
+
+        internal void Unsubscribe(NotifyCollectionChangedEventHandler handler)
+        {
+            Runs.CollectionChanged -= handler;
+            _handlers.Remove(handler);
+        }
+
+        internal void ClearHandlers()
+        {
+            foreach (var h in _handlers)
+            {
+                Runs.CollectionChanged -= h;
+            }
+            _handlers.Clear();
+        }
     }
 
     public class TerminalRun
@@ -35,6 +63,7 @@ namespace SpanCoder.Shell
         private PtyHost? _pty;
         private IBrush _currentBrush = Brushes.LightGray;
         private bool _carriageReturned;
+        private string _pendingEscape = "";
         private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
         private readonly object _decoderLock = new();
 
@@ -100,7 +129,14 @@ namespace SpanCoder.Shell
                 }
 
                 SyncRuns();
-                line.Runs.CollectionChanged += (s, e) => SyncRuns();
+                NotifyCollectionChangedEventHandler runsHandler = (s, e) => SyncRuns();
+                line.Subscribe(runsHandler);
+                tb.AttachedToVisualTree += (_, _) =>
+                {
+                    line.Subscribe(runsHandler);
+                    SyncRuns();
+                };
+                tb.DetachedFromVisualTree += (_, _) => line.Unsubscribe(runsHandler);
 
                 return tb;
             }, true);
@@ -175,8 +211,34 @@ namespace SpanCoder.Shell
             });
         }
 
+        public void AppendOutput(string text)
+        {
+            ProcessOutputText(text);
+        }
+
+        public void Clear()
+        {
+            _pendingEscape = "";
+            _currentBrush = Brushes.LightGray;
+            _carriageReturned = false;
+            foreach (var line in _lines)
+            {
+                line.ClearHandlers();
+            }
+            _lines.Clear();
+            _lines.Add(new TerminalLine());
+        }
+
         public void ProcessOutputText(string text)
         {
+            if (string.IsNullOrEmpty(text)) return;
+
+            if (!string.IsNullOrEmpty(_pendingEscape))
+            {
+                text = _pendingEscape + text;
+                _pendingEscape = "";
+            }
+
             int i = 0;
             while (i < text.Length)
             {
@@ -184,13 +246,19 @@ namespace SpanCoder.Shell
 
                 if (c == '\x1B') // Escape sequence start
                 {
-                    if (i + 1 < text.Length && text[i + 1] == '[')
+                    if (i + 1 >= text.Length)
+                    {
+                        _pendingEscape = text.Substring(i);
+                        break;
+                    }
+
+                    if (text[i + 1] == '[')
                     {
                         int seqEnd = -1;
                         for (int j = i + 2; j < text.Length; j++)
                         {
                             char seqChar = text[j];
-                            if ((seqChar >= 'a' && seqChar <= 'z') || (seqChar >= 'A' && seqChar <= 'Z'))
+                            if (seqChar >= '\x40' && seqChar <= '\x7E')
                             {
                                 seqEnd = j;
                                 break;
@@ -205,6 +273,13 @@ namespace SpanCoder.Shell
                             i = seqEnd + 1;
                             continue;
                         }
+
+                        // Incomplete CSI sequence at end of chunk: buffer until next chunk (bounded to avoid unbounded growth on malformed streams)
+                        if (text.Length - i <= 64)
+                        {
+                            _pendingEscape = text.Substring(i);
+                            break;
+                        }
                     }
                 }
 
@@ -213,6 +288,8 @@ namespace SpanCoder.Shell
                     _lines.Add(new TerminalLine());
                     if (_lines.Count > 1000) // Keep scrollback capped
                     {
+                        var evicted = _lines[0];
+                        evicted.ClearHandlers();
                         _lines.RemoveAt(0);
                     }
                     _carriageReturned = false;
@@ -307,6 +384,10 @@ namespace SpanCoder.Shell
             {
                 if (seq == "2" || seq == "2J")
                 {
+                    foreach (var line in _lines)
+                    {
+                        line.ClearHandlers();
+                    }
                     _lines.Clear();
                     _lines.Add(new TerminalLine());
                 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -74,6 +75,7 @@ namespace SpanCoder.Shell
             Margin = new Thickness(0, 40, 0, 0); // Spaced slightly from top edge
             ZIndex = 200;
             IsVisible = false;
+            AutomationProperties.SetAutomationId(this, "CommandPalette.Overlay");
 
             Background = new SolidColorBrush(Color.Parse("#1E1E1E"));
             BorderBrush = new SolidColorBrush(Color.Parse("#007ACC")); // Sleek blue outline
@@ -111,6 +113,7 @@ namespace SpanCoder.Shell
                 FontSize = 13,
                 CaretBrush = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_searchBox, "CommandPalette.SearchBox");
             inputGrid.Children.Add(_searchBox);
             Grid.SetColumn(_searchBox, 1);
 
@@ -233,6 +236,7 @@ namespace SpanCoder.Shell
             };
 
             mainPanel.Children.Add(_listBox);
+            AutomationProperties.SetAutomationId(_listBox, "CommandPalette.List");
 
             Child = mainPanel;
 
@@ -298,8 +302,8 @@ namespace SpanCoder.Shell
                         _searchBox.Text = "";
                         break;
                     case "files":
-                        // Clear prefix to search files
-                        if (_searchBox.Text != null && (_searchBox.Text.StartsWith(">") || _searchBox.Text.StartsWith("@")))
+                        // Clear mode prefix to search files
+                        if (_searchBox.Text != null && (_searchBox.Text.StartsWith(">") || _searchBox.Text.StartsWith("@") || _searchBox.Text.StartsWith("?")))
                             _searchBox.Text = "";
                         break;
                     case "actions":
@@ -317,6 +321,11 @@ namespace SpanCoder.Shell
             };
 
             return tb;
+        }
+
+        public void InvalidateFileCache()
+        {
+            _lastScannedWorkspace = null;
         }
 
         public void Show(IEnumerable<CommandDescriptor> commands)
@@ -337,18 +346,16 @@ namespace SpanCoder.Shell
             _hasLspSymbols = false;
             _lspSymbols.Clear();
 
-            // Trigger workspace scan asynchronously
+            // Trigger workspace scan asynchronously so newly added/removed files are discovered
             string? wsPath = _window.WorkspaceRootPath;
             if (!string.IsNullOrEmpty(wsPath))
             {
-                if (_lastScannedWorkspace != wsPath)
-                {
-                    _lastScannedWorkspace = wsPath;
-                    Task.Run(() => ScanWorkspaceFiles(wsPath));
-                }
+                _lastScannedWorkspace = wsPath;
+                Task.Run(() => ScanWorkspaceFiles(wsPath));
             }
             else
             {
+                _lastScannedWorkspace = null;
                 lock (_filesLock)
                 {
                     _workspaceFiles.Clear();
@@ -659,42 +666,6 @@ namespace SpanCoder.Shell
         {
             if (string.IsNullOrEmpty(query)) return true;
             return text.Contains(query, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private List<SearchItem> GetLocalSymbols(string query)
-        {
-            var list = new List<SearchItem>();
-            var activeDoc = _window.ActiveDocumentView;
-            if (activeDoc == null) return list;
-
-            int count = activeDoc.GetLineCount();
-            for (int i = 0; i < count; i++)
-            {
-                var lineSpan = activeDoc.GetLine(i, out _, out var rented);
-                string text = lineSpan.ToString().Trim();
-                if (rented != null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
-
-                // Skip simple code structures and comment noise
-                if (text.StartsWith("//") || text.StartsWith("/*") || text.StartsWith("*"))
-                    continue;
-
-                if (text.Contains("class ") || text.Contains("struct ") || text.Contains("interface ") ||
-                    text.Contains("void ") || text.Contains("public ") || text.Contains("private ") || 
-                    text.Contains("protected ") || text.Contains("internal "))
-                {
-                    int braceIdx = text.IndexOf('{');
-                    if (braceIdx >= 0) text = text.Substring(0, braceIdx).Trim();
-                    int semiIdx = text.IndexOf(';');
-                    if (semiIdx >= 0) text = text.Substring(0, semiIdx).Trim();
-
-                    if (!string.IsNullOrEmpty(text) && Match(text, query))
-                    {
-                        list.Add(new SearchItem(text, $"Line {i + 1}", "", "Symbol", i));
-                    }
-                }
-            }
-
-            return list;
         }
 
         private void UpdateTabsHighlight(string activeMode)

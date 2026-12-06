@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -27,10 +28,12 @@ namespace SpanCoder.Shell
         private readonly Button _cancelBtn;
 
         private readonly List<string> _drivePaths = new();
+        private bool _isClosed;
 
         public InstallMicroPythonWindow()
         {
             Title = "Flash UF2 Bootloader Firmware";
+            AutomationProperties.SetAutomationId(this, "MicroPython.Window");
             Width = 560;
             Height = 460;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -191,11 +194,7 @@ namespace SpanCoder.Shell
                 Background = new SolidColorBrush(Color.Parse("#3E3E42")),
                 Foreground = Brushes.White
             };
-            refreshBtn.Click += (s, e) =>
-            {
-                ScanVolumes();
-                UpdateInstallButtonState();
-            };
+            refreshBtn.Click += (s, e) => ScanVolumesAsync();
 
             _installBtn = new Button
             {
@@ -216,6 +215,7 @@ namespace SpanCoder.Shell
                 Background = new SolidColorBrush(Color.Parse("#3E3E42")),
                 Foreground = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_cancelBtn, "MicroPython.CloseButton");
             _cancelBtn.Click += (s, e) => Close();
 
             buttonsLayout.Children.Add(refreshBtn);
@@ -225,8 +225,18 @@ namespace SpanCoder.Shell
 
             Content = mainLayout;
 
-            ScanVolumes();
+            _targetVolumeComboBox.ItemsSource = new List<string> { "< Scanning drives... >" };
+            _drivePaths.Add("");
+            _targetVolumeComboBox.SelectedIndex = 0;
             _targetVolumeComboBox.SelectionChanged += (s, e) => UpdateInstallButtonState();
+            UpdateInstallButtonState();
+            ScanVolumesAsync();
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            base.OnClosed(e);
         }
 
         /// <summary>
@@ -299,40 +309,50 @@ namespace SpanCoder.Shell
             return true;
         }
 
-        private void ScanVolumes()
+        private void ScanVolumesAsync()
         {
-            var volumes = new List<string>();
-            _drivePaths.Clear();
-
-            try
+            _ = Task.Run(() =>
             {
-                foreach (var drive in DriveInfo.GetDrives())
+                var volumes = new List<string>();
+                var drivePaths = new List<string>();
+
+                try
                 {
-                    if (!drive.IsReady) continue;
+                    foreach (var drive in DriveInfo.GetDrives())
+                    {
+                        if (!drive.IsReady) continue;
 
-                    bool isBootloader = drive.VolumeLabel.Contains("RPI-RP2", StringComparison.OrdinalIgnoreCase) ||
-                                        drive.VolumeLabel.Contains("RP2350", StringComparison.OrdinalIgnoreCase) ||
-                                        File.Exists(Path.Combine(drive.Name, "INFO_UF2.TXT"));
+                        bool isBootloader = drive.VolumeLabel.Contains("RPI-RP2", StringComparison.OrdinalIgnoreCase) ||
+                                            drive.VolumeLabel.Contains("RP2350", StringComparison.OrdinalIgnoreCase) ||
+                                            File.Exists(Path.Combine(drive.Name, "INFO_UF2.TXT"));
 
-                    if (!isBootloader) continue;
+                        if (!isBootloader) continue;
 
-                    volumes.Add($"{drive.Name} ({drive.VolumeLabel}) [UF2 BOOTLOADER]");
-                    _drivePaths.Add(drive.Name);
+                        volumes.Add($"{drive.Name} ({drive.VolumeLabel}) [UF2 BOOTLOADER]");
+                        drivePaths.Add(drive.Name);
+                    }
                 }
-            }
-            catch (Exception ex)
-            {
-                SpanCoderDiagnostics.LogWarning($"[Uf2Flasher] Error scanning drives: {ex.Message}");
-            }
+                catch (Exception ex)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[Uf2Flasher] Error scanning drives: {ex.Message}");
+                }
 
-            if (volumes.Count == 0)
-            {
-                volumes.Add("< No UF2 bootloader volume detected (connect device in BOOTSEL mode) >");
-                _drivePaths.Add("");
-            }
+                if (volumes.Count == 0)
+                {
+                    volumes.Add("< No UF2 bootloader volume detected (connect device in BOOTSEL mode) >");
+                    drivePaths.Add("");
+                }
 
-            _targetVolumeComboBox.ItemsSource = volumes;
-            _targetVolumeComboBox.SelectedIndex = 0;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (_isClosed) return;
+                    _drivePaths.Clear();
+                    _drivePaths.AddRange(drivePaths);
+                    _targetVolumeComboBox.ItemsSource = volumes;
+                    _targetVolumeComboBox.SelectedIndex = 0;
+                    UpdateInstallButtonState();
+                });
+            });
         }
 
         private void UpdateInstallButtonState()
@@ -365,7 +385,15 @@ namespace SpanCoder.Shell
 
         private async Task StartInstallationAsync()
         {
-            string targetVolume = _drivePaths[_targetVolumeComboBox.SelectedIndex];
+            int selectedIdx = _targetVolumeComboBox.SelectedIndex;
+            if (selectedIdx < 0 || selectedIdx >= _drivePaths.Count)
+            {
+                _infoText.Text = "Aborted: No target bootloader volume selected.";
+                _infoText.Foreground = Brushes.Red;
+                return;
+            }
+
+            string targetVolume = _drivePaths[selectedIdx];
             string uf2Path = _uf2FileTextBox.Text?.Trim() ?? "";
 
             if (string.IsNullOrEmpty(targetVolume) || !Directory.Exists(targetVolume))

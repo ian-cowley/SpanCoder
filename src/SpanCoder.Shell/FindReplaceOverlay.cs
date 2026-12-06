@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -17,15 +19,19 @@ namespace SpanCoder.Shell
         private readonly TextBlock _statusLabel;
         private readonly Grid _replaceRow;
         private readonly Button _toggleReplaceBtn;
+        private readonly ToggleButton _matchCaseBtn;
+        private readonly ToggleButton _wholeWordBtn;
+        private readonly ToggleButton _regexBtn;
         private bool _isReplaceVisible;
 
         public FindReplaceOverlay(EditorPane pane)
         {
             _pane = pane;
             _canvas = pane.Canvas;
+            _canvas.SearchMatchesUpdated += OnCanvasSearchMatchesUpdated;
 
             // Premium Styling
-            Width = 320;
+            Width = 390;
             VerticalAlignment = VerticalAlignment.Top;
             HorizontalAlignment = HorizontalAlignment.Right;
             Margin = new Thickness(0, 8, 20, 0); // Spaced from top and vertical scrollbar
@@ -42,12 +48,15 @@ namespace SpanCoder.Shell
 
             // --- Row 0: Find Input Row ---
             var findGrid = new Grid();
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Toggle replace button
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star)); // Find TextBox
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Match counts
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Prev
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Next
-            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Close
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 0: Toggle replace button
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star)); // 1: Find TextBox
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 2: Aa
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 3: ab
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 4: .*
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 5: Match counts
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 6: Prev
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 7: Next
+            findGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // 8: Close
 
             // Toggle Replace Button
             _toggleReplaceBtn = new Button
@@ -81,10 +90,30 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 CaretBrush = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_findInput, "FindOverlay.FindBox");
             _findInput.TextChanged += (s, e) => OnFindTextChanged();
             _findInput.KeyDown += OnInputKeyDown;
             findGrid.Children.Add(_findInput);
             Grid.SetColumn(_findInput, 1);
+
+            // Match Case, Whole Word, Regex ToggleButtons
+            _matchCaseBtn = CreateOptionToggle("Aa", "Match Case");
+            AutomationProperties.SetAutomationId(_matchCaseBtn, "FindOverlay.MatchCase");
+            AutomationProperties.SetName(_matchCaseBtn, "Match Case");
+            findGrid.Children.Add(_matchCaseBtn);
+            Grid.SetColumn(_matchCaseBtn, 2);
+
+            _wholeWordBtn = CreateOptionToggle("ab", "Match Whole Word");
+            AutomationProperties.SetAutomationId(_wholeWordBtn, "FindOverlay.WholeWord");
+            AutomationProperties.SetName(_wholeWordBtn, "Match Whole Word");
+            findGrid.Children.Add(_wholeWordBtn);
+            Grid.SetColumn(_wholeWordBtn, 3);
+
+            _regexBtn = CreateOptionToggle(".*", "Use Regular Expression");
+            AutomationProperties.SetAutomationId(_regexBtn, "FindOverlay.Regex");
+            AutomationProperties.SetName(_regexBtn, "Use Regular Expression");
+            findGrid.Children.Add(_regexBtn);
+            Grid.SetColumn(_regexBtn, 4);
 
             // Status Label
             _statusLabel = new TextBlock
@@ -95,23 +124,38 @@ namespace SpanCoder.Shell
                 Margin = new Thickness(4, 0, 4, 0),
                 VerticalAlignment = VerticalAlignment.Center
             };
+            AutomationProperties.SetAutomationId(_statusLabel, "FindOverlay.Status");
             findGrid.Children.Add(_statusLabel);
-            Grid.SetColumn(_statusLabel, 2);
+            Grid.SetColumn(_statusLabel, 5);
 
             // Prev Button
-            var prevBtn = CreateIconButton("↑", "Previous Match (Shift+Enter)", () => _canvas.FindPrevMatch());
+            var prevBtn = CreateIconButton("↑", "Previous Match (Shift+Enter)", () =>
+            {
+                _canvas.FindPrevMatch();
+                UpdateStatus();
+            });
+            AutomationProperties.SetAutomationId(prevBtn, "FindOverlay.Prev");
+            AutomationProperties.SetName(prevBtn, "Previous Match");
             findGrid.Children.Add(prevBtn);
-            Grid.SetColumn(prevBtn, 3);
+            Grid.SetColumn(prevBtn, 6);
 
             // Next Button
-            var nextBtn = CreateIconButton("↓", "Next Match (Enter)", () => _canvas.FindNextMatch());
+            var nextBtn = CreateIconButton("↓", "Next Match (Enter)", () =>
+            {
+                _canvas.FindNextMatch();
+                UpdateStatus();
+            });
+            AutomationProperties.SetAutomationId(nextBtn, "FindOverlay.Next");
+            AutomationProperties.SetName(nextBtn, "Next Match");
             findGrid.Children.Add(nextBtn);
-            Grid.SetColumn(nextBtn, 4);
+            Grid.SetColumn(nextBtn, 7);
 
             // Close Button
             var closeBtn = CreateIconButton("✕", "Close (Esc)", () => Hide());
+            AutomationProperties.SetAutomationId(closeBtn, "FindOverlay.Close");
+            AutomationProperties.SetName(closeBtn, "Close Find and Replace");
             findGrid.Children.Add(closeBtn);
-            Grid.SetColumn(closeBtn, 5);
+            Grid.SetColumn(closeBtn, 8);
 
             mainLayout.Children.Add(findGrid);
             Grid.SetRow(findGrid, 0);
@@ -140,6 +184,7 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 CaretBrush = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_replaceInput, "FindOverlay.ReplaceBox");
             _replaceInput.KeyDown += OnInputKeyDown;
             _replaceRow.Children.Add(_replaceInput);
             Grid.SetColumn(_replaceInput, 1);
@@ -149,6 +194,7 @@ namespace SpanCoder.Shell
                 _canvas.ReplaceActiveMatch(_replaceInput.Text ?? "");
                 UpdateStatus();
             });
+            AutomationProperties.SetAutomationId(replaceBtn, "FindOverlay.Replace");
             _replaceRow.Children.Add(replaceBtn);
             Grid.SetColumn(replaceBtn, 2);
 
@@ -157,6 +203,7 @@ namespace SpanCoder.Shell
                 _canvas.ReplaceAllMatches(_replaceInput.Text ?? "");
                 UpdateStatus();
             });
+            AutomationProperties.SetAutomationId(replaceAllBtn, "FindOverlay.ReplaceAll");
             _replaceRow.Children.Add(replaceAllBtn);
             Grid.SetColumn(replaceAllBtn, 3);
 
@@ -165,6 +212,46 @@ namespace SpanCoder.Shell
 
             Child = mainLayout;
             IsVisible = false;
+        }
+
+        private ToggleButton CreateOptionToggle(string text, string tooltip)
+        {
+            var btn = new ToggleButton
+            {
+                Content = text,
+                Background = Brushes.Transparent,
+                Foreground = Brushes.LightGray,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(2),
+                Width = 22,
+                Height = 22,
+                FontSize = 10,
+                Padding = new Thickness(0),
+                Margin = new Thickness(1, 0),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand),
+                Focusable = false
+            };
+            ToolTip.SetTip(btn, tooltip);
+            btn.IsCheckedChanged += (s, e) =>
+            {
+                bool active = btn.IsChecked == true;
+                btn.Background = active ? new SolidColorBrush(Color.Parse("#007ACC")) : Brushes.Transparent;
+                btn.Foreground = active ? Brushes.White : Brushes.LightGray;
+                OnSearchOptionsChanged();
+            };
+            return btn;
+        }
+
+        private void OnSearchOptionsChanged()
+        {
+            _canvas.SetSearchOptions(
+                _matchCaseBtn.IsChecked == true,
+                _wholeWordBtn.IsChecked == true,
+                _regexBtn.IsChecked == true);
+            UpdateStatus();
         }
 
         private Button CreateIconButton(string text, string tooltip, Action action)
@@ -216,11 +303,14 @@ namespace SpanCoder.Shell
             _replaceRow.IsVisible = showReplace;
             _toggleReplaceBtn.Content = showReplace ? "▾" : "▸";
             
-            // Populate selection text if any text is selected
-            string selectedText = _canvas.GetSelectedText(out _, out _);
-            if (!string.IsNullOrEmpty(selectedText) && !selectedText.Contains('\n') && !selectedText.Contains('\r'))
+            // Populate selection text only if there is an actual active selection (avoid prefilling entire line)
+            if (_canvas.HasSelection(out _, out _))
             {
-                _findInput.Text = selectedText;
+                string selectedText = _canvas.GetSelectedText(out _, out _);
+                if (!string.IsNullOrEmpty(selectedText) && !selectedText.Contains('\n') && !selectedText.Contains('\r'))
+                {
+                    _findInput.Text = selectedText;
+                }
             }
 
             _findInput.Focus();
@@ -242,6 +332,14 @@ namespace SpanCoder.Shell
             _toggleReplaceBtn.Content = _isReplaceVisible ? "▾" : "▸";
         }
 
+        private void OnCanvasSearchMatchesUpdated()
+        {
+            if (IsVisible)
+            {
+                UpdateStatus();
+            }
+        }
+
         private void OnFindTextChanged()
         {
             _canvas.UpdateSearchQuery(_findInput.Text ?? "");
@@ -250,6 +348,13 @@ namespace SpanCoder.Shell
 
         private void UpdateStatus()
         {
+            if (!string.IsNullOrEmpty(_canvas.SearchError))
+            {
+                _statusLabel.Text = _canvas.SearchError;
+                _statusLabel.Foreground = Brushes.IndianRed;
+                return;
+            }
+
             int total = _canvas.SearchMatches.Count;
             if (total == 0)
             {

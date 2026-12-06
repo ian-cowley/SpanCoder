@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using SpanCoder.Contracts;
 
@@ -30,7 +31,7 @@ namespace SpanCoder.Shell
             public long Downloads { get; set; }
         }
 
-        public static async Task<List<PackageData>> SearchPackagesAsync(string query, bool includePrerelease, int take = 30)
+        public static async Task<List<PackageData>> SearchPackagesAsync(string query, bool includePrerelease, int take = 30, CancellationToken ct = default)
         {
             try
             {
@@ -40,10 +41,10 @@ namespace SpanCoder.Shell
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.UserAgent.ParseAdd("SpanCoder/1.0 NuGetClient");
 
-                var response = await _httpClient.SendAsync(request);
+                var response = await _httpClient.SendAsync(request, ct);
                 response.EnsureSuccessStatusCode();
 
-                string json = await response.Content.ReadAsStringAsync();
+                string json = await response.Content.ReadAsStringAsync(ct);
                 
                 var list = new List<PackageData>();
                 using (var doc = JsonDocument.Parse(json))
@@ -61,6 +62,10 @@ namespace SpanCoder.Shell
                     }
                 }
                 return list;
+            }
+            catch (OperationCanceledException)
+            {
+                return new List<PackageData>();
             }
             catch (Exception ex)
             {

@@ -91,6 +91,10 @@ namespace SpanCoder.Shell
                                                 pane.Canvas.AdjustCaret(offset, addedLength, deletedLength);
                                                 TriggerHtmlPreviewUpdate();
                                             }
+                                            else if (!string.IsNullOrEmpty(pane.Canvas.SearchQuery))
+                                            {
+                                                pane.Canvas.RefreshSearchMatches();
+                                            }
                                         }
                                         RebuildTabsUI(pane);
                                     }
@@ -249,6 +253,10 @@ namespace SpanCoder.Shell
                                         {
                                             LogHelper.Log($"[ShellWindow] OnEngineMessage BatchEditResponse: Calling AdjustCaretsForBatch on active pane canvas");
                                             pane.Canvas.AdjustCaretsForBatch(edits);
+                                        }
+                                        else if (!string.IsNullOrEmpty(pane.Canvas.SearchQuery))
+                                        {
+                                            pane.Canvas.RefreshSearchMatches();
                                         }
                                     }
                                     RebuildTabsUI(pane);

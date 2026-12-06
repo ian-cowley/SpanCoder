@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -26,12 +27,16 @@ namespace SpanCoder.Shell
         private readonly TextBlock _statusText;
         private readonly Button _saveBtn;
         private readonly Button _deployBtn;
+        private bool _isCommandCustomEdited;
+        private bool _suppressCmdChange;
+        private string _lastPresetCommand = "";
 
         public HardwareDeployWindow(ShellWindow shellWindow)
         {
             _shellWindow = shellWindow;
 
             Title = "Hardware Deploy & Debug Configuration";
+            AutomationProperties.SetAutomationId(this, "HardwareDeploy.Window");
             Width = 580;
             Height = 460;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -197,6 +202,13 @@ namespace SpanCoder.Shell
                 BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
                 Margin = new Thickness(0, 4)
             };
+            _deployCmdTextBox.TextChanged += (s, e) =>
+            {
+                if (!_suppressCmdChange)
+                {
+                    _isCommandCustomEdited = !string.Equals(_deployCmdTextBox.Text ?? "", _lastPresetCommand, StringComparison.Ordinal);
+                }
+            };
             formGrid.Children.Add(lblCmd);
             Grid.SetRow(lblCmd, 5); Grid.SetColumn(lblCmd, 0);
             formGrid.Children.Add(_deployCmdTextBox);
@@ -265,10 +277,8 @@ namespace SpanCoder.Shell
             LoadExistingConfig();
         }
 
-        private void UpdateCommandPresets()
+        private string BuildPresetCommand()
         {
-            if (_deployCmdTextBox == null) return;
-
             string board = _targetBoardComboBox.SelectedItem as string ?? "";
             string probe = _probeComboBox.SelectedItem as string ?? "";
 
@@ -282,7 +292,29 @@ namespace SpanCoder.Shell
             else if (board.Contains("ESP32")) targetFile = "esp32.cfg";
 
             string prog = _programTextBox?.Text ?? "build/firmware.elf";
-            _deployCmdTextBox.Text = $"openocd -f interface/{interfaceFile} -f target/{targetFile} -c \"program {prog} verify reset exit\"";
+            return $"openocd -f interface/{interfaceFile} -f target/{targetFile} -c \"program {prog} verify reset exit\"";
+        }
+
+        private void UpdateCommandPresets()
+        {
+            if (_deployCmdTextBox == null) return;
+
+            bool matchesPrevPreset = string.IsNullOrWhiteSpace(_deployCmdTextBox.Text) ||
+                                     string.Equals(_deployCmdTextBox.Text, _lastPresetCommand, StringComparison.Ordinal);
+
+            string preset = BuildPresetCommand();
+            _lastPresetCommand = preset;
+
+            if (!matchesPrevPreset || (_isCommandCustomEdited && !string.IsNullOrWhiteSpace(_deployCmdTextBox.Text)))
+            {
+                _isCommandCustomEdited = true;
+                return;
+            }
+
+            _suppressCmdChange = true;
+            _deployCmdTextBox.Text = preset;
+            _isCommandCustomEdited = false;
+            _suppressCmdChange = false;
         }
 
         private void LoadExistingConfig()
@@ -305,10 +337,39 @@ namespace SpanCoder.Shell
                     using var doc = JsonDocument.Parse(json);
                     var root = doc.RootElement;
 
-                    if (root.TryGetProperty("gdbPath", out var gdbProp)) _gdbPathTextBox.Text = gdbProp.GetString();
-                    if (root.TryGetProperty("program", out var progProp)) _programTextBox.Text = progProp.GetString();
-                    if (root.TryGetProperty("target", out var targetProp)) _targetConnTextBox.Text = targetProp.GetString();
-                    if (root.TryGetProperty("deployCmd", out var deployProp)) _deployCmdTextBox.Text = deployProp.GetString();
+                    _suppressCmdChange = true;
+                    try
+                    {
+                        if (root.TryGetProperty("board", out var boardProp) && boardProp.GetString() is string boardVal)
+                        {
+                            var boards = _targetBoardComboBox.ItemsSource as IList<string>;
+                            if (boards != null)
+                            {
+                                int idx = boards.IndexOf(boardVal);
+                                if (idx >= 0) _targetBoardComboBox.SelectedIndex = idx;
+                            }
+                        }
+                        if (root.TryGetProperty("probe", out var probeProp) && probeProp.GetString() is string probeVal)
+                        {
+                            var probes = _probeComboBox.ItemsSource as IList<string>;
+                            if (probes != null)
+                            {
+                                int idx = probes.IndexOf(probeVal);
+                                if (idx >= 0) _probeComboBox.SelectedIndex = idx;
+                            }
+                        }
+
+                        if (root.TryGetProperty("gdbPath", out var gdbProp)) _gdbPathTextBox.Text = gdbProp.GetString();
+                        if (root.TryGetProperty("program", out var progProp)) _programTextBox.Text = progProp.GetString();
+                        if (root.TryGetProperty("target", out var targetProp)) _targetConnTextBox.Text = targetProp.GetString();
+                        _lastPresetCommand = BuildPresetCommand();
+                        if (root.TryGetProperty("deployCmd", out var deployProp)) _deployCmdTextBox.Text = deployProp.GetString();
+                        _isCommandCustomEdited = !string.Equals(_deployCmdTextBox.Text ?? "", _lastPresetCommand, StringComparison.Ordinal);
+                    }
+                    finally
+                    {
+                        _suppressCmdChange = false;
+                    }
 
                     _statusText.Text = "Configuration loaded from spancoder_debug.json.";
                     _statusText.Foreground = Brushes.LightGreen;
@@ -324,7 +385,27 @@ namespace SpanCoder.Shell
         private void SaveConfiguration()
         {
             string? ws = _shellWindow.WorkspaceRootPath;
-            if (string.IsNullOrEmpty(ws)) return;
+            if (string.IsNullOrEmpty(ws))
+            {
+                _statusText.Text = "No active workspace/folder opened. Configuration cannot be saved.";
+                _statusText.Foreground = Brushes.Red;
+                return;
+            }
+
+            string gdbPath = _gdbPathTextBox.Text?.Trim() ?? "";
+            string program = _programTextBox.Text?.Trim() ?? "";
+            string target = _targetConnTextBox.Text?.Trim() ?? "";
+            string deployCmd = _deployCmdTextBox.Text?.Trim() ?? "";
+
+            if (string.IsNullOrWhiteSpace(gdbPath) ||
+                string.IsNullOrWhiteSpace(program) ||
+                string.IsNullOrWhiteSpace(target) ||
+                string.IsNullOrWhiteSpace(deployCmd))
+            {
+                _statusText.Text = "Validation failed: GDB Path, Target Program, GDB Target Port, and Deploy Command are all required.";
+                _statusText.Foreground = Brushes.OrangeRed;
+                return;
+            }
 
             string configPath = Path.Combine(ws, "spancoder_debug.json");
 
@@ -335,13 +416,15 @@ namespace SpanCoder.Shell
                 {
                     writer.WriteStartObject();
                     writer.WriteString("type", "silicon");
-                    writer.WriteString("gdbPath", _gdbPathTextBox.Text ?? "gdb-multiarch");
-                    writer.WriteString("program", _programTextBox.Text ?? "build/firmware.elf");
-                    writer.WriteString("target", _targetConnTextBox.Text ?? "localhost:3333");
-                    writer.WriteString("deployCmd", _deployCmdTextBox.Text ?? "");
+                    writer.WriteString("board", _targetBoardComboBox.SelectedItem as string ?? "");
+                    writer.WriteString("probe", _probeComboBox.SelectedItem as string ?? "");
+                    writer.WriteString("gdbPath", gdbPath);
+                    writer.WriteString("program", program);
+                    writer.WriteString("target", target);
+                    writer.WriteString("deployCmd", deployCmd);
                     
                     writer.WriteStartArray("autorun");
-                    writer.WriteStringValue($"target remote {_targetConnTextBox.Text}");
+                    writer.WriteStringValue($"target remote {target}");
                     writer.WriteStringValue("load");
                     writer.WriteStringValue("monitor reset halt");
                     writer.WriteEndArray();
@@ -362,8 +445,20 @@ namespace SpanCoder.Shell
 
         private void TriggerFlashDeploy()
         {
-            string cmd = _deployCmdTextBox.Text ?? "";
-            if (string.IsNullOrEmpty(cmd)) return;
+            if (string.IsNullOrWhiteSpace(_shellWindow.WorkspaceRootPath))
+            {
+                _statusText.Text = "No active workspace/folder opened. Open a workspace before deploying.";
+                _statusText.Foreground = Brushes.Red;
+                return;
+            }
+
+            string cmd = _deployCmdTextBox.Text?.Trim() ?? "";
+            if (string.IsNullOrWhiteSpace(cmd))
+            {
+                _statusText.Text = "Deploy/Flash command cannot be empty.";
+                _statusText.Foreground = Brushes.Red;
+                return;
+            }
 
             _statusText.Text = "Starting deployment command...";
             _statusText.Foreground = Brushes.SkyBlue;

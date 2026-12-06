@@ -123,31 +123,47 @@ namespace SpanCoder.Shell
 
         private static TrueTypeFont? TryLoadSystemTrueTypeFont()
         {
-            string[] candidatePaths = new[]
+            string fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+            string[] candidatePaths =
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "consola.ttf"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "cascadia.ttf"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "CascadiaCode.ttf"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "arial.ttf"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "segoeui.ttf"),
+                // Windows / macOS preferred paths first
+                Path.Combine(fontsDir, "consola.ttf"),
+                Path.Combine(fontsDir, "cascadia.ttf"),
+                Path.Combine(fontsDir, "CascadiaCode.ttf"),
+                Path.Combine(fontsDir, "arial.ttf"),
+                Path.Combine(fontsDir, "segoeui.ttf"),
+                "/System/Library/Fonts/SFNSMono.ttf",
+                // Fedora / RHEL / Arch / Debian monospace paths
+                "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf",
+                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+                "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                 "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-                "/System/Library/Fonts/SFNSMono.ttf"
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"
             };
 
-            foreach (var path in candidatePaths)
+            foreach (string path in candidatePaths)
             {
-                try
+                var loaded = TryLoadValidatedTrueTypeFont(path);
+                if (loaded != null)
                 {
-                    if (File.Exists(path))
-                    {
-                        byte[] fontBytes = File.ReadAllBytes(path);
-                        return new TrueTypeFont(fontBytes);
-                    }
+                    return loaded;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            }
+
+            string userFontsDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".local",
+                "share",
+                "fonts");
+
+            foreach (string path in CollectDiscoveredFontCandidates("/usr/share/fonts", userFontsDir))
+            {
+                var loaded = TryLoadValidatedTrueTypeFont(path);
+                if (loaded != null)
                 {
-                    SpanCoderDiagnostics.LogDebug($"[TextEditorCanvas] Skipping system font '{path}': {ex.Message}");
+                    return loaded;
                 }
             }
 
@@ -160,6 +176,101 @@ namespace SpanCoder.Shell
                 SpanCoderDiagnostics.LogWarning($"[TextEditorCanvas] Failed creating fallback TrueType font: {ex.Message}");
                 return null;
             }
+        }
+
+        private static TrueTypeFont? TryLoadValidatedTrueTypeFont(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    return null;
+                }
+
+                byte[] fontBytes = File.ReadAllBytes(path);
+                var font = new TrueTypeFont(fontBytes);
+                if (font.HasGlyfTable && font.NumGlyphs > 50)
+                {
+                    return font;
+                }
+
+                SpanCoderDiagnostics.LogDebug(
+                    $"[TextEditorCanvas] Skipping system font '{path}': HasGlyfTable={font.HasGlyfTable}, NumGlyphs={font.NumGlyphs}");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                SpanCoderDiagnostics.LogDebug($"[TextEditorCanvas] Skipping system font '{path}': {ex.Message}");
+                return null;
+            }
+        }
+
+        private static List<string> CollectDiscoveredFontCandidates(params string[] roots)
+        {
+            var discovered = new List<string>();
+            var pending = new Stack<(string Dir, int Depth)>();
+
+            foreach (string root in roots)
+            {
+                if (!string.IsNullOrWhiteSpace(root) && Directory.Exists(root))
+                {
+                    pending.Push((root, 0));
+                }
+            }
+
+            while (pending.Count > 0)
+            {
+                (string dir, int depth) = pending.Pop();
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(dir))
+                    {
+                        if (file.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase))
+                        {
+                            discovered.Add(file);
+                        }
+                    }
+
+                    if (depth < 6)
+                    {
+                        foreach (string subDir in Directory.EnumerateDirectories(dir))
+                        {
+                            pending.Push((subDir, depth + 1));
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[TextEditorCanvas] Skipping font scan dir '{dir}': {ex.Message}");
+                }
+            }
+
+            discovered.Sort(static (a, b) =>
+            {
+                int rankCmp = GetFontCandidateRank(a).CompareTo(GetFontCandidateRank(b));
+                return rankCmp != 0 ? rankCmp : string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+
+            return discovered;
+        }
+
+        private static int GetFontCandidateRank(string filePath)
+        {
+            string name = Path.GetFileName(filePath);
+            bool isMono = name.Contains("Mono", StringComparison.OrdinalIgnoreCase);
+            bool isRegular = name.Contains("Regular", StringComparison.OrdinalIgnoreCase);
+            bool isStyled = name.Contains("Bold", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Italic", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("Oblique", StringComparison.OrdinalIgnoreCase);
+
+            if (isMono && isRegular && !isStyled) return 0;
+            if (isMono && !isStyled) return 1;
+            if (isMono && isRegular) return 2;
+            if (isMono) return 3;
+            if (isRegular && !isStyled) return 4;
+            if (!isStyled) return 5;
+            if (isRegular) return 6;
+            return 7;
         }
 
         private static void FillRect(IGraphicsCanvas canvas, float x, float y, float w, float h, in GPaint paint)
@@ -202,6 +313,12 @@ namespace SpanCoder.Shell
             float gutterWidth = (float)GetGutterWidth();
             EnsureGlacierFont();
             var font = _glacierFont!;
+            // CpuGraphicsCanvas.DrawText treats y as the text baseline (BearingY is negative ascent),
+            // so offset each line's top y by font ascent + padding to keep Line 1 unclipped.
+            float ascent = font.EffectiveTypeface is { Ascender: > 0, UnitsPerEm: > 0 } tf
+                ? (tf.Ascender / (float)tf.UnitsPerEm) * font.Size
+                : font.Size * 0.8f;
+            float baselineOffset = ascent + Math.Max(1.0f, (float)((LineHeight - font.Size) * 0.35));
 
             int startVisibleIndex = (int)(ScrollY / LineHeight);
             int endVisibleIndex = (int)((ScrollY + height) / LineHeight) + 1;
@@ -225,12 +342,35 @@ namespace SpanCoder.Shell
                 if (renderLen > 0 && lineSpan[renderLen - 1] == '\n') renderLen--;
                 if (renderLen > 0 && lineSpan[renderLen - 1] == '\r') renderLen--;
 
+                long lineStartOffset = doc.GetLineStart(i);
+                long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
+
+                for (int matchIdx = 0; matchIdx < _searchMatches.Count; matchIdx++)
+                {
+                    var match = _searchMatches[matchIdx];
+                    if (lineStartOffset < match.End && lineEndOffset > match.Start)
+                    {
+                        int selStartInLine = Math.Max((int)lineStartOffset, match.Start) - (int)lineStartOffset;
+                        int selEndInLine = Math.Min((int)lineEndOffset, match.End) - (int)lineStartOffset;
+                        int startCol = Math.Min(renderLen, selStartInLine);
+                        int endCol = Math.Min(renderLen, selEndInLine);
+                        float startX = (float)(gutterWidth + 10 + startCol * CharWidth - ScrollX);
+                        float endX = (float)(gutterWidth + 10 + endCol * CharWidth - ScrollX);
+                        if (endX > startX)
+                        {
+                            bool isActive = matchIdx == _activeSearchMatchIndex;
+                            var matchPaint = isActive
+                                ? new GPaint(new GRgba32(255, 215, 0, 120))
+                                : new GPaint(new GRgba32(255, 165, 0, 60));
+                            FillRect(canvas, startX, yOffset, endX - startX, (float)LineHeight, matchPaint);
+                        }
+                    }
+                }
+
                 int minOffset = Math.Min(_selectionStartOffset, _selectionEndOffset);
                 int maxOffset = Math.Max(_selectionStartOffset, _selectionEndOffset);
                 if (minOffset != -1 && maxOffset != -1 && minOffset != maxOffset)
                 {
-                    long lineStartOffset = doc.GetLineStart(i);
-                    long lineEndOffset = (i + 1 < lineCount) ? doc.GetLineStart(i + 1) : doc.Length;
                     if (lineStartOffset < maxOffset && lineEndOffset > minOffset)
                     {
                         int selStartInLine = Math.Max((int)lineStartOffset, minOffset) - (int)lineStartOffset;
@@ -256,6 +396,8 @@ namespace SpanCoder.Shell
                 bool hasGhost = i == CaretLine && !string.IsNullOrEmpty(GhostText) && CaretAbsoluteOffset == GhostTextOffset;
                 float textStartX = (float)(gutterWidth + 10 - ScrollX);
 
+                float textY = yOffset + baselineOffset;
+
                 if (renderLen > 0)
                 {
                     ReadOnlySpan<char> span = lineSpan.Slice(0, renderLen);
@@ -270,13 +412,13 @@ namespace SpanCoder.Shell
                         {
                             var gapSpan = span.Slice(currentPos, token.Start - currentPos);
                             float gapX = textStartX + (float)(currentPos * CharWidth);
-                            canvas.DrawText(gapSpan, gapX, yOffset, font, DefaultTextPaint);
+                            canvas.DrawText(gapSpan, gapX, textY, font, DefaultTextPaint);
                         }
 
                         var tokenSpan = span.Slice(token.Start, token.Length);
                         float tokenX = textStartX + (float)(token.Start * CharWidth);
                         var tokenPaint = GetTokenPaint(token.Type);
-                        canvas.DrawText(tokenSpan, tokenX, yOffset, font, tokenPaint);
+                        canvas.DrawText(tokenSpan, tokenX, textY, font, tokenPaint);
                         currentPos = token.Start + token.Length;
                     }
 
@@ -284,7 +426,7 @@ namespace SpanCoder.Shell
                     {
                         var tailSpan = span.Slice(currentPos, span.Length - currentPos);
                         float tailX = textStartX + (float)(currentPos * CharWidth);
-                        canvas.DrawText(tailSpan, tailX, yOffset, font, DefaultTextPaint);
+                        canvas.DrawText(tailSpan, tailX, textY, font, DefaultTextPaint);
                     }
                 }
 
@@ -292,7 +434,36 @@ namespace SpanCoder.Shell
                 {
                     int caretColClamped = Math.Max(0, Math.Min(CaretCol, renderLen));
                     float ghostX = textStartX + (float)(caretColClamped * CharWidth);
-                    canvas.DrawText(GhostText.AsSpan(), ghostX, yOffset, font, GhostTextPaint);
+                    canvas.DrawText(GhostText.AsSpan(), ghostX, textY, font, GhostTextPaint);
+                }
+
+                foreach (var diag in _diagnostics)
+                {
+                    if (diag.StartOffset < lineEndOffset && diag.EndOffset >= lineStartOffset)
+                    {
+                        int startCol = Math.Max(0, diag.StartOffset - (int)lineStartOffset);
+                        int endCol = Math.Min(renderLen, diag.EndOffset - (int)lineStartOffset);
+                        if (startCol < endCol)
+                        {
+                            float startX = (float)(gutterWidth + 10 + startCol * CharWidth - ScrollX);
+                            float endX = (float)(gutterWidth + 10 + endCol * CharWidth - ScrollX);
+                            float squiggleY = yOffset + (float)LineHeight - 2.0f;
+                            var diagPaint = diag.Severity == 1
+                                ? new GPaint(new GRgba32(255, 60, 60, 255), PaintStyle.Stroke, 1.0f)
+                                : new GPaint(new GRgba32(255, 200, 0, 255), PaintStyle.Stroke, 1.0f);
+                            var sqPath = new VectorPath();
+                            float sx = startX;
+                            bool up = true;
+                            sqPath.MoveTo(sx, squiggleY + 1.5f);
+                            while (sx < endX)
+                            {
+                                sx = Math.Min(sx + 2.0f, endX);
+                                sqPath.LineTo(sx, squiggleY + (up ? -1.5f : 1.5f));
+                                up = !up;
+                            }
+                            canvas.DrawPath(sqPath, diagPaint);
+                        }
+                    }
                 }
 
                 if (rented != null)
@@ -343,12 +514,75 @@ namespace SpanCoder.Shell
                 DrawLine(canvas, gutterWidth, 0, gutterWidth, height, new GPaint(new GRgba32(50, 50, 50, 255), PaintStyle.Stroke, 1.0f));
 
                 Span<char> numSpan = stackalloc char[16];
+                var bpPaint = new GPaint(new GRgba32(229, 20, 0, 255));
+                var debugArrowPaint = new GPaint(new GRgba32(255, 215, 0, 255));
+                var foldPaint = new GPaint(new GRgba32(0x85, 0x85, 0x85, 255), PaintStyle.Stroke, 1.2f);
                 for (int v = startVisibleIndex; v <= endVisibleIndex; v++)
                 {
-                    int lineNum = (_visibleLines.Count > 0 ? _visibleLines[v] : v) + 1;
+                    int docLineIdx = _visibleLines.Count > 0 ? _visibleLines[v] : v;
+                    int lineNum = docLineIdx + 1;
+                    float rowTop = (float)((v * LineHeight) - ScrollY);
+
+                    if (_gitLineChanges.TryGetValue(lineNum, out var gitStatus))
+                    {
+                        var gitPaint = gitStatus switch
+                        {
+                            GitLineChangeType.Added => new GPaint(new GRgba32(0x23, 0xD1, 0x60, 255)),
+                            GitLineChangeType.Modified => new GPaint(new GRgba32(0x20, 0x9C, 0xEE, 255)),
+                            GitLineChangeType.Deleted => new GPaint(new GRgba32(0xFF, 0x38, 0x60, 255)),
+                            _ => default
+                        };
+                        if (gitStatus == GitLineChangeType.Deleted)
+                        {
+                            FillRect(canvas, 0, rowTop, 3, 3, gitPaint);
+                        }
+                        else if (gitPaint.Color.A > 0)
+                        {
+                            FillRect(canvas, 0, rowTop, 3, (float)LineHeight, gitPaint);
+                        }
+                    }
+
+                    if (_breakpoints.Contains(lineNum))
+                    {
+                        var bpPath = new VectorPath();
+                        bpPath.AddCircle(10f, rowTop + (float)(LineHeight * 0.5), 4.5f);
+                        canvas.FillPath(bpPath, bpPaint);
+                    }
+
+                    if (DebugActiveLine == lineNum)
+                    {
+                        var arrowPath = new VectorPath();
+                        arrowPath.MoveTo(4f, rowTop + 4f);
+                        arrowPath.LineTo(14f, rowTop + (float)(LineHeight * 0.5));
+                        arrowPath.LineTo(4f, rowTop + (float)LineHeight - 4f);
+                        arrowPath.Close();
+                        canvas.FillPath(arrowPath, debugArrowPaint);
+                    }
+
+                    var range = _foldingRanges.FirstOrDefault(r => r.StartLine == docLineIdx);
+                    if (range != null)
+                    {
+                        var foldPath = new VectorPath();
+                        float cx = gutterWidth - 8f;
+                        float cy = rowTop + (float)(LineHeight * 0.5);
+                        if (range.IsFolded)
+                        {
+                            foldPath.MoveTo(cx - 2f, cy - 3.5f);
+                            foldPath.LineTo(cx + 2f, cy);
+                            foldPath.LineTo(cx - 2f, cy + 3.5f);
+                        }
+                        else
+                        {
+                            foldPath.MoveTo(cx - 3.5f, cy - 2f);
+                            foldPath.LineTo(cx, cy + 2f);
+                            foldPath.LineTo(cx + 3.5f, cy - 2f);
+                        }
+                        canvas.DrawPath(foldPath, foldPaint);
+                    }
+
                     lineNum.TryFormat(numSpan, out int charsWritten);
-                    float lineNumX = gutterWidth - 10 - (float)(charsWritten * CharWidth);
-                    float lineNumY = (float)((v * LineHeight) - ScrollY);
+                    float lineNumX = gutterWidth - 18 - (float)(charsWritten * CharWidth);
+                    float lineNumY = rowTop + baselineOffset;
                     canvas.DrawText(numSpan.Slice(0, charsWritten), lineNumX, lineNumY, font, GutterNumberPaint);
                 }
             }

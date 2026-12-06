@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -34,6 +35,7 @@ namespace SpanCoder.Shell
 
             // 1. Dynamic Menu
             _mainMenu = ShellLayoutManager.BuildMenu(OnCommandInvoked);
+            AutomationProperties.SetAutomationId(_mainMenu, "Shell.MainMenu");
             mainGrid.Children.Add(_mainMenu);
             Grid.SetRow(_mainMenu, 0);
 
@@ -46,6 +48,7 @@ namespace SpanCoder.Shell
                 Spacing = 6,
                 Margin = new Thickness(0)
             };
+            AutomationProperties.SetAutomationId(_toolbarPanel, "Shell.Toolbar");
 
             _toolbarBorder = new Border
             {
@@ -62,8 +65,8 @@ namespace SpanCoder.Shell
             // Add default toolbar items
             AddToolbarButton("Toggle Line Comment", "Edit.ToggleLineComment", "Toggle Line Comment (Ctrl+/)");
             AddToolbarButton("Toggle Block Comment", "Edit.ToggleBlockComment", "Toggle Block Comment (Ctrl+Shift+/)");
-            AddToolbarButton("âš¡ Hot Reload", "Build.HotReload", "Hot Reload Changes (F4)");
-            AddToolbarButton("ðŸ”Œ Deploy & Debug", "Build.DeployToHardware", "Deploy to Microcontroller & Debug (F6)");
+            AddToolbarButton("Hot Reload", "Build.HotReload", "Hot Reload Changes (F4)");
+            AddToolbarButton("Deploy & Debug", "Build.DeployToHardware", "Deploy to Microcontroller & Debug (F6)");
 
             // 2. Workspace Layout
             var workspaceGrid = new Grid();
@@ -93,6 +96,7 @@ namespace SpanCoder.Shell
                 TabStripPlacement = Dock.Top,
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
+            AutomationProperties.SetAutomationId(_sidebarTabControl, "Shell.SidebarTabs");
 
             // Collapse horizontal tab headers so only Activity Bar controls switching
             _sidebarTabControl.Styles.Add(new Avalonia.Styling.Style(x => x.OfType<TabItem>())
@@ -182,7 +186,7 @@ namespace SpanCoder.Shell
                 Text = "CHANGES",
                 Foreground = Brushes.DarkGray,
                 FontSize = 11,
-                Padding = new Thickness(10, 8, 10, 4),
+                Padding = new Thickness(8, 8, 4, 4),
                 FontWeight = FontWeight.Bold,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -193,64 +197,122 @@ namespace SpanCoder.Shell
             {
                 Orientation = Orientation.Horizontal,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 4, 10, 0),
-                Spacing = 4
+                Margin = new Thickness(0, 4, 6, 0),
+                Spacing = 2
             };
-            
-            BtnGitPull = new Button
+
+            BtnGitRefresh = new Button
             {
-                Content = "Pull",
+                Content = "Refresh",
                 FontSize = 10,
-                Padding = new Thickness(6, 2),
+                Padding = new Thickness(4, 2),
                 Background = new SolidColorBrush(Color.Parse("#333333")),
                 Foreground = Brushes.White,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            ToolTip.SetTip(BtnGitRefresh, "Refresh Source Control Status");
+            AutomationProperties.SetAutomationId(BtnGitRefresh, "Git.Refresh");
+            BtnGitRefresh.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
+            {
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Git refresh skipped: No active workspace folder.";
+                    return;
+                }
+                _statusBar.Text = "Refreshing git status...";
+                await RefreshGitStatusAsync();
+                _statusBar.Text = _gitProvider.LastCommandSucceeded
+                    ? "Git status refreshed."
+                    : (string.IsNullOrWhiteSpace(_gitProvider.LastError)
+                        ? "Git refresh failed."
+                        : $"Git refresh failed: {_gitProvider.LastError}");
+            }, "GitRefresh");
+
+            BtnGitPull = new Button
+            {
+                Content = "Pull",
+                FontSize = 10,
+                Padding = new Thickness(4, 2),
+                Background = new SolidColorBrush(Color.Parse("#333333")),
+                Foreground = Brushes.White,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            ToolTip.SetTip(BtnGitPull, "Pull from Remote");
+            AutomationProperties.SetAutomationId(BtnGitPull, "Git.Pull");
             BtnGitPull.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
-                if (string.IsNullOrEmpty(_fileTree.RootPath)) return;
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Git pull skipped: No active workspace folder.";
+                    return;
+                }
                 _statusBar.Text = "Pulling from remote...";
                 await _gitProvider.PullAsync();
-                _statusBar.Text = "Pulled from remote.";
+                bool ok = _gitProvider.LastCommandSucceeded;
+                string? err = _gitProvider.LastError;
                 await RefreshGitStatusAsync();
+                _statusBar.Text = ok
+                    ? "Pulled from remote."
+                    : (string.IsNullOrWhiteSpace(err) ? "Pull failed." : $"Pull failed: {err}");
             }, "GitPull");
 
             BtnGitStageAll = new Button
             {
                 Content = "Stage All",
                 FontSize = 10,
-                Padding = new Thickness(6, 2),
+                Padding = new Thickness(4, 2),
                 Background = new SolidColorBrush(Color.Parse("#333333")),
                 Foreground = Brushes.White,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            ToolTip.SetTip(BtnGitStageAll, "Stage All Changes");
+            AutomationProperties.SetAutomationId(BtnGitStageAll, "Git.StageAll");
             BtnGitStageAll.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
-                if (string.IsNullOrEmpty(_fileTree.RootPath)) return;
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Stage All skipped: No active workspace folder.";
+                    return;
+                }
                 _statusBar.Text = "Staging all files...";
                 await _gitProvider.StageAllAsync();
-                _statusBar.Text = "Staged all files.";
+                bool ok = _gitProvider.LastCommandSucceeded;
+                string? err = _gitProvider.LastError;
                 await RefreshGitStatusAsync();
+                _statusBar.Text = ok
+                    ? "Staged all files."
+                    : (string.IsNullOrWhiteSpace(err) ? "Stage All failed." : $"Stage All failed: {err}");
             }, "GitStageAll");
 
             BtnGitUnstageAll = new Button
             {
                 Content = "Unstage All",
                 FontSize = 10,
-                Padding = new Thickness(6, 2),
+                Padding = new Thickness(4, 2),
                 Background = new SolidColorBrush(Color.Parse("#333333")),
                 Foreground = Brushes.White,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            ToolTip.SetTip(BtnGitUnstageAll, "Unstage All Changes");
+            AutomationProperties.SetAutomationId(BtnGitUnstageAll, "Git.UnstageAll");
             BtnGitUnstageAll.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
-                if (string.IsNullOrEmpty(_fileTree.RootPath)) return;
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Unstage All skipped: No active workspace folder.";
+                    return;
+                }
                 _statusBar.Text = "Unstaging all files...";
                 await _gitProvider.UnstageAllAsync();
-                _statusBar.Text = "Unstaged all files.";
+                bool ok = _gitProvider.LastCommandSucceeded;
+                string? err = _gitProvider.LastError;
                 await RefreshGitStatusAsync();
+                _statusBar.Text = ok
+                    ? "Unstaged all files."
+                    : (string.IsNullOrWhiteSpace(err) ? "Unstage All failed." : $"Unstage All failed: {err}");
             }, "GitUnstageAll");
 
+            gitToolbar.Children.Add(BtnGitRefresh);
             gitToolbar.Children.Add(BtnGitPull);
             gitToolbar.Children.Add(BtnGitStageAll);
             gitToolbar.Children.Add(BtnGitUnstageAll);
@@ -366,6 +428,7 @@ namespace SpanCoder.Shell
                 Margin = new Thickness(8, 4),
                 FontSize = 12
             };
+            AutomationProperties.SetAutomationId(_commitMessageInput, "Git.CommitMessage");
             commitPanel.Children.Add(_commitMessageInput);
 
             var buttonsPanel = new Grid();
@@ -382,15 +445,32 @@ namespace SpanCoder.Shell
                 Margin = new Thickness(8, 2, 4, 4),
                 Height = 28
             };
+            AutomationProperties.SetAutomationId(btnCommit, "Git.Commit");
             btnCommit.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
                 string msg = _commitMessageInput.Text ?? "";
-                if (!string.IsNullOrWhiteSpace(msg))
+                if (string.IsNullOrWhiteSpace(msg))
                 {
-                    await _gitProvider.CommitAsync(msg);
-                    _commitMessageInput.Text = "";
-                    await RefreshGitStatusAsync();
+                    _statusBar.Text = "Please enter a commit message before committing.";
+                    return;
                 }
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Commit skipped: No active workspace folder.";
+                    return;
+                }
+                _statusBar.Text = "Committing changes...";
+                await _gitProvider.CommitAsync(msg);
+                bool ok = _gitProvider.LastCommandSucceeded;
+                string? err = _gitProvider.LastError;
+                if (ok)
+                {
+                    _commitMessageInput.Text = "";
+                }
+                await RefreshGitStatusAsync();
+                _statusBar.Text = ok
+                    ? "Committed changes."
+                    : (string.IsNullOrWhiteSpace(err) ? "Commit failed." : $"Commit failed: {err}");
             }, "GitCommit");
             buttonsPanel.Children.Add(btnCommit);
             Grid.SetColumn(btnCommit, 0);
@@ -405,10 +485,22 @@ namespace SpanCoder.Shell
                 Margin = new Thickness(4, 2, 8, 4),
                 Height = 28
             };
+            AutomationProperties.SetAutomationId(btnPush, "Git.Push");
             btnPush.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(async () =>
             {
+                if (string.IsNullOrEmpty(_fileTree.RootPath))
+                {
+                    _statusBar.Text = "Push skipped: No active workspace folder.";
+                    return;
+                }
+                _statusBar.Text = "Pushing changes...";
                 await _gitProvider.PushAsync();
+                bool ok = _gitProvider.LastCommandSucceeded;
+                string? err = _gitProvider.LastError;
                 await RefreshGitStatusAsync();
+                _statusBar.Text = ok
+                    ? "Pushed changes to remote."
+                    : (string.IsNullOrWhiteSpace(err) ? "Push failed." : $"Push failed: {err}");
             }, "GitPush");
             buttonsPanel.Children.Add(btnPush);
             Grid.SetColumn(btnPush, 1);
@@ -694,7 +786,7 @@ namespace SpanCoder.Shell
                           ""id"": ""html-preview.show"",
                           ""displayName"": ""Show HTML Preview"",
                           ""category"": ""View"",
-                          ""defaultShortcut"": ""Ctrl+Shift+H""
+                          ""defaultShortcut"": ""Ctrl+Shift+V""
                         }
                       ],
                       ""menuItems"": [
@@ -978,10 +1070,10 @@ namespace SpanCoder.Shell
             };
 
             var btnContinue = CreateDebugToolbarButton("|> Continue", "Debug.Start", Brushes.Green);
-            var btnStepOver = CreateDebugToolbarButton("â†· Step Over", "Debug.StepOver", Brushes.LightBlue);
-            var btnStepInto = CreateDebugToolbarButton("â†“ Step Into", "Debug.StepInto", Brushes.LightGreen);
-            var btnStepOut = CreateDebugToolbarButton("â†‘ Step Out", "Debug.StepOut", Brushes.LightYellow);
-            var btnStop = CreateDebugToolbarButton("â–  Stop", "Debug.Stop", Brushes.Red);
+            var btnStepOver = CreateDebugToolbarButton("Step Over", "Debug.StepOver", Brushes.LightBlue);
+            var btnStepInto = CreateDebugToolbarButton("Step Into", "Debug.StepInto", Brushes.LightGreen);
+            var btnStepOut = CreateDebugToolbarButton("Step Out", "Debug.StepOut", Brushes.LightYellow);
+            var btnStop = CreateDebugToolbarButton("Stop", "Debug.Stop", Brushes.Red);
 
             debugToolbarPanel.Children.Add(btnContinue);
             debugToolbarPanel.Children.Add(btnStepOver);
@@ -1023,8 +1115,9 @@ namespace SpanCoder.Shell
             _bottomTabControl = new TabControl
             {
                 Background = new SolidColorBrush(Color.Parse("#1E1E1E")),
-                TabStripPlacement = Dock.Bottom
+                TabStripPlacement = Dock.Top
             };
+            AutomationProperties.SetAutomationId(_bottomTabControl, "Shell.BottomTabs");
 
             var terminalTabHeader = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2) };
             terminalTabHeader.Children.Add(new Avalonia.Controls.Shapes.Path
@@ -1117,11 +1210,10 @@ namespace SpanCoder.Shell
             _editorPaneGrid.Children.Add(_bottomTabControl);
             Grid.SetRow(_bottomTabControl, 2);
 
-            // Start the PTY process
+            // Capture default workspace synchronously, then defer PTY startup and workspace file enumeration off the UI critical path
             _terminalPty = new PtyHost();
-            string workingDir = _fileTree.RootPath != null 
-                ? (Directory.Exists(_fileTree.RootPath) ? _fileTree.RootPath : Path.GetDirectoryName(_fileTree.RootPath) ?? "C:\\")
-                : "C:\\";
+            string defaultWorkspace = Environment.GetEnvironmentVariable("SPANCODER_DEFAULT_WORKSPACE") ?? Environment.CurrentDirectory;
+            string workingDir = Directory.Exists(defaultWorkspace) ? defaultWorkspace : "C:\\";
 
             string shellPath = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "powershell.exe" : "/bin/bash";
             string[] shellArgs = Array.Empty<string>();
@@ -1137,10 +1229,27 @@ namespace SpanCoder.Shell
                 }
             }
 
-            if (_terminalPty.Start(shellPath, shellArgs, workingDir, 80, 24))
+            _ = Task.Run(() =>
             {
-                _terminalControl.BindPty(_terminalPty);
-            }
+                if (_isWindowClosed) return;
+                if (_terminalPty.Start(shellPath, shellArgs, workingDir, 80, 24))
+                {
+                    if (_isWindowClosed)
+                    {
+                        _terminalPty.Dispose();
+                        return;
+                    }
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (_isWindowClosed)
+                        {
+                            _terminalPty.Dispose();
+                            return;
+                        }
+                        _terminalControl?.BindPty(_terminalPty);
+                    });
+                }
+            });
 
             workspaceGrid.Children.Add(_editorPaneGrid);
             Grid.SetColumn(_editorPaneGrid, 3);
@@ -1154,7 +1263,9 @@ namespace SpanCoder.Shell
                 Background = new SolidColorBrush(Color.Parse("#1A1A1A")),
                 Height = 22
             };
+            AutomationProperties.SetAutomationId(_statusBarGrid, "Shell.StatusBar");
             _statusBarGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star)); // Left status text
+            _statusBarGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Encoding & Language blocks
             _statusBarGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Right extension controls
 
             _leftStatusBarPanel = new StackPanel
@@ -1170,6 +1281,7 @@ namespace SpanCoder.Shell
                 FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            AutomationProperties.SetAutomationId(_gitBranchStatusText, "StatusBar.GitBranch");
 
             _gitBranchStatusBlock = new Border
             {
@@ -1215,10 +1327,64 @@ namespace SpanCoder.Shell
                 VerticalAlignment = VerticalAlignment.Center,
                 FontSize = 11
             };
+            AutomationProperties.SetAutomationId(_statusBar, "StatusBar.MainText");
+            _statusBar.PropertyChanged += (s, e) =>
+            {
+                if (e.Property == TextBlock.TextProperty)
+                {
+                    UpdateEncodingAndLanguageStatus();
+                }
+            };
             _leftStatusBarPanel.Children.Add(_statusBar);
 
             _statusBarGrid.Children.Add(_leftStatusBarPanel);
             Grid.SetColumn(_leftStatusBarPanel, 0);
+
+            _encodingStatusText = new TextBlock
+            {
+                Text = "UTF-8",
+                Foreground = Brushes.DarkGray,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0)
+            };
+            AutomationProperties.SetAutomationId(_encodingStatusText, "StatusBar.Encoding");
+
+            _languageStatusText = new TextBlock
+            {
+                Text = "Plain Text",
+                Foreground = Brushes.DarkGray,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0)
+            };
+            AutomationProperties.SetAutomationId(_languageStatusText, "StatusBar.Language");
+
+            var metadataSep = new TextBlock
+            {
+                Text = "|",
+                Foreground = Brushes.DarkGray,
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var metadataGrid = new Grid
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 8, 0)
+            };
+            metadataGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+            metadataGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+            metadataGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+            metadataGrid.Children.Add(_encodingStatusText);
+            Grid.SetColumn(_encodingStatusText, 0);
+            metadataGrid.Children.Add(metadataSep);
+            Grid.SetColumn(metadataSep, 1);
+            metadataGrid.Children.Add(_languageStatusText);
+            Grid.SetColumn(_languageStatusText, 2);
+
+            _statusBarGrid.Children.Add(metadataGrid);
+            Grid.SetColumn(metadataGrid, 1);
 
             _statusBarExtensionPanel = new StackPanel
             {
@@ -1228,7 +1394,7 @@ namespace SpanCoder.Shell
                 VerticalAlignment = VerticalAlignment.Center
             };
             _statusBarGrid.Children.Add(_statusBarExtensionPanel);
-            Grid.SetColumn(_statusBarExtensionPanel, 1);
+            Grid.SetColumn(_statusBarExtensionPanel, 2);
 
             mainGrid.Children.Add(_statusBarGrid);
             Grid.SetRow(_statusBarGrid, 3);
@@ -1246,26 +1412,157 @@ namespace SpanCoder.Shell
 
             this.LayoutUpdated += (s, e) => UpdateScrollbars();
 
-            // Default workspace root path (resolved from SPANCODER_DEFAULT_WORKSPACE or current directory)
-            string defaultWorkspace = Environment.GetEnvironmentVariable("SPANCODER_DEFAULT_WORKSPACE") ?? Environment.CurrentDirectory;
-            if (System.IO.Directory.Exists(defaultWorkspace))
+            // Defer workspace *.slnx/*.sln enumeration off the synchronous UI thread
+            if (Directory.Exists(defaultWorkspace))
             {
-                string? solutionFile = System.IO.Directory.EnumerateFiles(defaultWorkspace, "*.slnx").FirstOrDefault()
-                    ?? System.IO.Directory.EnumerateFiles(defaultWorkspace, "*.sln").FirstOrDefault();
-                _fileTree.SetRootPath(solutionFile ?? defaultWorkspace);
+                _ = Task.Run(() =>
+                {
+                    if (_isWindowClosed) return;
+                    string? resolvedRoot = null;
+                    try
+                    {
+                        string? solutionFile = Directory.EnumerateFiles(defaultWorkspace, "*.slnx").FirstOrDefault()
+                            ?? Directory.EnumerateFiles(defaultWorkspace, "*.sln").FirstOrDefault();
+                        resolvedRoot = solutionFile ?? defaultWorkspace;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        resolvedRoot = defaultWorkspace;
+                    }
+
+                    if (_isWindowClosed || resolvedRoot == null) return;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_isWindowClosed && _fileTree.RootPath == null)
+                        {
+                            _fileTree.SetRootPath(resolvedRoot);
+                        }
+                    });
+                });
             }
 
             // Register key bindings for all core commands
             RebuildKeyBindings();
-            KeybindingsManager.KeybindingsChanged += () =>
+            _keybindingsChangedHandler = () =>
             {
                 Avalonia.Threading.Dispatcher.UIThread.Post(RebuildKeyBindings);
             };
+            KeybindingsManager.KeybindingsChanged += _keybindingsChangedHandler;
+
+            // Apply and observe workbench settings
+            _statusBarGrid.IsVisible = !string.Equals(SettingsManager.Get("workbench.statusBarVisible"), "false", StringComparison.OrdinalIgnoreCase);
+            ApplyWorkbenchTheme(SettingsManager.Get("workbench.theme"));
+            _settingChangedHandler = OnShellSettingChanged;
+            SettingsManager.SettingChanged += _settingChangedHandler;
 
             UpdateStatusBar();
+            UpdateEncodingAndLanguageStatus();
             UpdateEditMenuState();
             StartGitMonitoring();
             StartLocalAiMonitoring();
+        }
+
+        private void OnShellSettingChanged(string id)
+        {
+            if (id.Equals("workbench.statusBarVisible", StringComparison.OrdinalIgnoreCase))
+            {
+                void ApplyStatusVisibility()
+                {
+                    if (_isWindowClosed) return;
+                    bool visible = !string.Equals(SettingsManager.Get("workbench.statusBarVisible"), "false", StringComparison.OrdinalIgnoreCase);
+                    _zenPrevStatusBarVisible = visible;
+                    if (!_zenMode)
+                    {
+                        _statusBarGrid.IsVisible = visible;
+                    }
+                }
+
+                if (Dispatcher.UIThread.CheckAccess()) ApplyStatusVisibility();
+                else Dispatcher.UIThread.Post(ApplyStatusVisibility);
+            }
+            else if (id.Equals("workbench.theme", StringComparison.OrdinalIgnoreCase))
+            {
+                void ApplyTheme()
+                {
+                    if (_isWindowClosed) return;
+                    ApplyWorkbenchTheme(SettingsManager.Get("workbench.theme"));
+                }
+
+                if (Dispatcher.UIThread.CheckAccess()) ApplyTheme();
+                else Dispatcher.UIThread.Post(ApplyTheme);
+            }
+        }
+
+        private void ApplyWorkbenchTheme(string? themeName)
+        {
+            bool isLight = string.Equals(themeName, "Light", StringComparison.OrdinalIgnoreCase);
+            if (Application.Current != null)
+            {
+                Application.Current.RequestedThemeVariant = isLight ? ThemeVariant.Light : ThemeVariant.Dark;
+            }
+
+            if (isLight)
+            {
+                _toolbarBorder.Background = new SolidColorBrush(Color.Parse("#F3F3F3"));
+                _toolbarPanel.Background = new SolidColorBrush(Color.Parse("#F3F3F3"));
+                _toolbarBorder.BorderBrush = new SolidColorBrush(Color.Parse("#CCCCCC"));
+                _activityBarPanel.Background = new SolidColorBrush(Color.Parse("#EAEAEA"));
+                _sidebarTabControl.Background = new SolidColorBrush(Color.Parse("#F5F5F5"));
+                _statusBarGrid.Background = new SolidColorBrush(Color.Parse("#E5E5E5"));
+                _gitBranchStatusText.Foreground = new SolidColorBrush(Color.Parse("#1E1E1E"));
+                var lightText = new SolidColorBrush(Color.Parse("#333333"));
+                _statusBar.Foreground = lightText;
+                _encodingStatusText.Foreground = lightText;
+                _languageStatusText.Foreground = lightText;
+            }
+            else
+            {
+                _toolbarBorder.Background = new SolidColorBrush(Color.Parse("#252526"));
+                _toolbarPanel.Background = new SolidColorBrush(Color.Parse("#252526"));
+                _toolbarBorder.BorderBrush = new SolidColorBrush(Color.Parse("#2D2D2D"));
+                _activityBarPanel.Background = new SolidColorBrush(Color.Parse("#181818"));
+                _sidebarTabControl.Background = new SolidColorBrush(Color.Parse("#1A1A1A"));
+                _statusBarGrid.Background = new SolidColorBrush(Color.Parse("#1A1A1A"));
+                _gitBranchStatusText.Foreground = Brushes.White;
+                _statusBar.Foreground = Brushes.DarkGray;
+                _encodingStatusText.Foreground = Brushes.DarkGray;
+                _languageStatusText.Foreground = Brushes.DarkGray;
+            }
+        }
+
+        private void UpdateEncodingAndLanguageStatus()
+        {
+            if (_encodingStatusText == null || _languageStatusText == null) return;
+            _encodingStatusText.Text = "UTF-8";
+            string? path = _activeDocument?.FilePath ?? (_canvas.Document != null ? _currentFilePath : null);
+            _languageStatusText.Text = ResolveLanguageDisplayName(path);
+        }
+
+        internal static string ResolveLanguageDisplayName(string? filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) ||
+                string.Equals(filePath, "Untitled", StringComparison.OrdinalIgnoreCase) ||
+                filePath.StartsWith("extension://", StringComparison.OrdinalIgnoreCase))
+            {
+                return "Plain Text";
+            }
+
+            string ext = Path.GetExtension(filePath).ToLowerInvariant();
+            return ext switch
+            {
+                ".cs" => "C#",
+                ".py" => "Python",
+                ".js" => "JavaScript",
+                ".ts" => "TypeScript",
+                ".json" => "JSON",
+                ".md" => "Markdown",
+                ".xml" or ".csproj" or ".slnx" => "XML",
+                ".html" or ".htm" => "HTML",
+                ".css" => "CSS",
+                ".rs" => "Rust",
+                ".cpp" or ".h" => "C++",
+                _ => "Plain Text"
+            };
         }
 
 
@@ -1324,21 +1621,35 @@ namespace SpanCoder.Shell
                 VerticalAlignment = VerticalAlignment.Center
             };
             ToolTip.SetTip(button, tooltipText);
+            string activityId = index switch
+            {
+                0 => "ActivityBar.Explorer",
+                1 => "ActivityBar.SourceControl",
+                2 => "ActivityBar.RunAndDebug",
+                3 => "ActivityBar.Extensions",
+                4 => "ActivityBar.AiChat",
+                _ => $"ActivityBar.Tab{index}"
+            };
+            AutomationProperties.SetAutomationId(button, activityId);
+            AutomationProperties.SetName(button, tooltipText);
             button.Click += (s, e) =>
             {
-                if (_sidebarCol.Width.Value <= 50)
+                bool isCollapsed = _sidebarCol.Width.Value <= 50 || !_sidebarTabControl.IsVisible;
+                if (isCollapsed)
                 {
-                    // If collapsed, expand to default
-                    _sidebarCol.Width = new GridLength(220);
+                    SetSidebarExpanded(true);
+                    _sidebarTabControl.SelectedIndex = index;
                 }
                 else if (_sidebarTabControl.SelectedIndex == index)
                 {
-                    // Toggle collapse if clicking the already active tab
-                    _sidebarCol.Width = new GridLength(0);
+                    SetSidebarExpanded(false);
                 }
-                
-                _sidebarTabControl.SelectedIndex = index;
-                UpdateActivityBarSelection(index);
+                else
+                {
+                    _sidebarTabControl.SelectedIndex = index;
+                }
+
+                UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
             };
 
             var iconPath = new Avalonia.Controls.Shapes.Path
@@ -1368,7 +1679,7 @@ namespace SpanCoder.Shell
                 var indicator = _activityBarIndicators[i];
                 var iconPath = button.Content as Avalonia.Controls.Shapes.Path;
 
-                bool isActive = i == selectedIndex && _sidebarCol.Width.Value > 50;
+                bool isActive = i == selectedIndex && _sidebarCol.Width.Value > 50 && _sidebarTabControl.IsVisible;
 
                 if (indicator != null)
                 {
@@ -1417,24 +1728,33 @@ namespace SpanCoder.Shell
         }
 
         private double _lastSidebarWidth = 220;
-        public void ToggleSidebar()
+        private void SetSidebarExpanded(bool expanded)
         {
-            bool isCurrentlyVisible = _sidebarCol.Width.Value > 0;
-            if (isCurrentlyVisible)
-            {
-                _lastSidebarWidth = _sidebarCol.Width.Value;
-                _sidebarCol.MinWidth = 0;
-                _sidebarCol.Width = new GridLength(0);
-                _sidebarSplitter.IsVisible = false;
-                _sidebarTabControl.IsVisible = false;
-            }
-            else
+            if (expanded)
             {
                 _sidebarCol.MinWidth = 150;
                 _sidebarCol.Width = new GridLength(_lastSidebarWidth > 0 ? _lastSidebarWidth : 220);
                 _sidebarSplitter.IsVisible = true;
                 _sidebarTabControl.IsVisible = true;
             }
+            else
+            {
+                if (_sidebarCol.Width.Value > 0)
+                {
+                    _lastSidebarWidth = _sidebarCol.Width.Value;
+                }
+                _sidebarCol.MinWidth = 0;
+                _sidebarCol.Width = new GridLength(0);
+                _sidebarSplitter.IsVisible = false;
+                _sidebarTabControl.IsVisible = false;
+            }
+        }
+
+        public void ToggleSidebar()
+        {
+            bool isCurrentlyVisible = _sidebarCol.Width.Value > 0 && _sidebarTabControl.IsVisible;
+            SetSidebarExpanded(!isCurrentlyVisible);
+            UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
         }
 
         private double _lastBottomPanelHeight = 180;
@@ -1504,48 +1824,88 @@ namespace SpanCoder.Shell
             window.ToggleZenMode();
         }
 
+        private bool _zenPrevMenuVisible = true;
+        private bool _zenPrevToolbarVisible = true;
+        private bool _zenPrevStatusBarVisible = true;
+        private bool _zenPrevSidebarVisible = true;
+        private double _zenPrevSidebarWidth = 220;
+        private bool _zenPrevBottomPanelVisible = true;
+        private double _zenPrevBottomPanelHeight = 180;
+        private bool _zenPrevGutterVisible = true;
+
         public void ToggleZenMode()
         {
             _zenMode = !_zenMode;
-            bool showGutter = !_zenMode;
-
-            foreach (var pane in _editorPanes)
-            {
-                pane.Canvas.IsGutterVisible = showGutter;
-            }
 
             if (_zenMode)
             {
+                _zenPrevMenuVisible = _mainMenu.IsVisible;
+                _zenPrevToolbarVisible = _toolbarBorder.IsVisible;
+                _zenPrevStatusBarVisible = _statusBarGrid.IsVisible;
+                _zenPrevSidebarVisible = _sidebarCol.Width.Value > 0 && _sidebarTabControl.IsVisible;
+                if (_zenPrevSidebarVisible)
+                {
+                    _zenPrevSidebarWidth = _sidebarCol.Width.Value;
+                }
+                var bottomRow = _editorPaneGrid.RowDefinitions[2];
+                _zenPrevBottomPanelVisible = bottomRow.Height.Value > 0 && _bottomTabControl.IsVisible;
+                if (_zenPrevBottomPanelVisible)
+                {
+                    _zenPrevBottomPanelHeight = bottomRow.Height.Value;
+                }
+                _zenPrevGutterVisible = _activePane.Canvas.IsGutterVisible;
+
+                foreach (var pane in _editorPanes)
+                {
+                    pane.Canvas.IsGutterVisible = false;
+                }
+
                 _mainMenu.IsVisible = false;
                 _toolbarBorder.IsVisible = false;
                 _statusBarGrid.IsVisible = false;
 
-                _sidebarCol.MinWidth = 0;
-                _sidebarCol.Width = new GridLength(0);
-                _sidebarSplitter.IsVisible = false;
-                _sidebarTabControl.IsVisible = false;
+                SetSidebarExpanded(false);
 
-                var bottomRow = _editorPaneGrid.RowDefinitions[2];
                 bottomRow.Height = new GridLength(0);
                 _bottomSplitter.IsVisible = false;
                 _bottomTabControl.IsVisible = false;
             }
             else
             {
-                _mainMenu.IsVisible = true;
-                _toolbarBorder.IsVisible = true;
-                _statusBarGrid.IsVisible = true;
+                foreach (var pane in _editorPanes)
+                {
+                    pane.Canvas.IsGutterVisible = _zenPrevGutterVisible;
+                }
 
-                _sidebarCol.MinWidth = 150;
-                _sidebarCol.Width = new GridLength(_lastSidebarWidth > 0 ? _lastSidebarWidth : 220);
-                _sidebarSplitter.IsVisible = true;
-                _sidebarTabControl.IsVisible = true;
+                _mainMenu.IsVisible = _zenPrevMenuVisible;
+                _toolbarBorder.IsVisible = _zenPrevToolbarVisible;
+                _statusBarGrid.IsVisible = _zenPrevStatusBarVisible;
+
+                if (_zenPrevSidebarVisible)
+                {
+                    _lastSidebarWidth = _zenPrevSidebarWidth > 0 ? _zenPrevSidebarWidth : 220;
+                    SetSidebarExpanded(true);
+                }
+                else
+                {
+                    SetSidebarExpanded(false);
+                }
 
                 var bottomRow = _editorPaneGrid.RowDefinitions[2];
-                bottomRow.Height = new GridLength(_lastBottomPanelHeight > 0 ? _lastBottomPanelHeight : 180);
-                _bottomSplitter.IsVisible = true;
-                _bottomTabControl.IsVisible = true;
+                if (_zenPrevBottomPanelVisible)
+                {
+                    bottomRow.Height = new GridLength(_zenPrevBottomPanelHeight > 0 ? _zenPrevBottomPanelHeight : 180);
+                    _bottomSplitter.IsVisible = true;
+                    _bottomTabControl.IsVisible = true;
+                }
+                else
+                {
+                    bottomRow.Height = new GridLength(0);
+                    _bottomSplitter.IsVisible = false;
+                    _bottomTabControl.IsVisible = false;
+                }
             }
+            UpdateActivityBarSelection(_sidebarTabControl.SelectedIndex);
             UpdateScrollbars();
         }
 
@@ -1555,6 +1915,7 @@ namespace SpanCoder.Shell
             { "Edit.ToggleLineComment", ("M4,4 H20 V16 H6 L2,20 V4 Z M6,7 H18 M6,11 H14", "#858585") },
             { "Edit.ToggleBlockComment", ("M3,3 H21 V17 H3 Z M5,5 H19 V15 H5 Z M7,7 L17,13 M17,7 L7,13", "#858585") },
             { "Build.HotReload", ("M11,15 H6 L13,1 L11,9 H16 L9,23 Z", "#FF8C00") },
+            { "Build.DeployToHardware", ("M12,2 L16,8 H13 V14 H11 V8 H8 L12,2 Z M5,16 H19 V18 H5 V16 Z M7,20 H17 V22 H7 V20 Z", "#4EC9B0") },
             { "html-preview.show", ("M20,4 H4 C2.9,4 2,4.9 2,6 V18 C2,19.1 2.9,20 4,20 H20 C21.1,20 22,19.1 22,18 V6 C22,4.9 21.1,4 20,4 Z M20,18 H4 V6 H20 V18 Z M6,8 H10 V12 H6 V8 Z", "#D8A0DF") },
             { "languages.cargoBuild", ("M20,6 L12,2 L4,6 L12,10 L20,6 Z M4,8 V18 L12,22 L12,12 L4,8 Z M20,8 L12,12 V22 L20,18 V8 Z", "#F05032") },
 
@@ -1568,12 +1929,6 @@ namespace SpanCoder.Shell
 
         private void AddToolbarButton(string extensionId, string text, string commandId, string tooltip)
         {
-            string cleanText = text;
-            if (cleanText.StartsWith("âš¡ "))
-            {
-                cleanText = cleanText.Substring(2);
-            }
-
             Control contentControl;
             if (_toolbarIcons.TryGetValue(commandId, out var iconInfo))
             {
@@ -1622,6 +1977,8 @@ namespace SpanCoder.Shell
             btn.Click += (s, e) => OnCommandInvoked(commandId);
 
             ToolTip.SetTip(btn, tooltip);
+            AutomationProperties.SetAutomationId(btn, $"Toolbar.{commandId}");
+            AutomationProperties.SetName(btn, string.IsNullOrWhiteSpace(text) ? tooltip : text);
             _toolbarPanel.Children.Add(btn);
 
             if (!string.IsNullOrEmpty(extensionId))

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -22,8 +23,9 @@ namespace SpanCoder.Shell
         {
             _shellWindow = shellWindow;
             Title = "Settings";
-            Width = 650;
-            Height = 500;
+            AutomationProperties.SetAutomationId(this, "Settings.Window");
+            Width = 700;
+            Height = 520;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = new SolidColorBrush(Color.Parse("#1E1E1E"));
             Foreground = Brushes.LightGray;
@@ -52,14 +54,15 @@ namespace SpanCoder.Shell
                 Padding = new Thickness(8, 4),
                 FontSize = 13
             };
-            _searchBox.KeyUp += (s, e) => RefreshSettingsList();
+            AutomationProperties.SetAutomationId(_searchBox, "Settings.SearchBox");
+            _searchBox.TextChanged += (s, e) => RefreshSettingsList();
             searchPanel.Child = _searchBox;
             mainGrid.Children.Add(searchPanel);
             Grid.SetRow(searchPanel, 0);
 
             // Category & Content split
             var contentGrid = new Grid();
-            contentGrid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(160))); // Sidebar
+            contentGrid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(220)) { MinWidth = 200 }); // Sidebar
             contentGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto)); // Split border
             contentGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star)); // Content panel
 
@@ -68,8 +71,10 @@ namespace SpanCoder.Shell
             {
                 Background = new SolidColorBrush(Color.Parse("#252526")),
                 Foreground = Brushes.LightGray,
-                BorderThickness = new Thickness(0)
+                BorderThickness = new Thickness(0),
+                MinWidth = 200
             };
+            AutomationProperties.SetAutomationId(_categoryList, "Settings.CategoryList");
             _categoryList.SelectionChanged += (s, e) => RefreshSettingsList();
             contentGrid.Children.Add(_categoryList);
             Grid.SetColumn(_categoryList, 0);
@@ -183,9 +188,11 @@ namespace SpanCoder.Shell
                 }
                 else
                 {
+                    bool isApiKey = desc.Id.EndsWith(".apikey", StringComparison.OrdinalIgnoreCase);
                     var tb = new TextBox
                     {
                         Text = currentVal,
+                        PasswordChar = isApiKey ? '•' : '\0',
                         Background = new SolidColorBrush(Color.Parse("#1A1A1A")),
                         Foreground = Brushes.White,
                         BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
@@ -193,15 +200,60 @@ namespace SpanCoder.Shell
                         FontSize = 12,
                         Padding = new Thickness(6, 4)
                     };
-                    tb.LostFocus += (s, e) =>
+                    var validationLabel = new TextBlock
                     {
-                        SettingsManager.Set(desc.Id, tb.Text ?? "");
+                        Text = "",
+                        Foreground = Brushes.IndianRed,
+                        FontSize = 11,
+                        IsVisible = false
                     };
+                    void ApplyTextChange()
+                    {
+                        string candidate = tb.Text ?? "";
+                        if (TryValidateSettingValue(desc.Id, desc.Type, candidate, out string err))
+                        {
+                            validationLabel.IsVisible = false;
+                            validationLabel.Text = "";
+                            SettingsManager.Set(desc.Id, candidate);
+                        }
+                        else
+                        {
+                            validationLabel.Text = err;
+                            validationLabel.IsVisible = true;
+                        }
+                    }
+                    tb.TextChanged += (s, e) => ApplyTextChange();
+                    tb.LostFocus += (s, e) => ApplyTextChange();
                     settingPanel.Children.Add(tb);
+                    settingPanel.Children.Add(validationLabel);
                 }
 
                 _settingsContainer.Children.Add(settingPanel);
             }
+        }
+
+        private static bool TryValidateSettingValue(string id, string type, string raw, out string error)
+        {
+            if (type.Equals("integer", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!int.TryParse(raw.Trim(), out int val))
+                {
+                    error = "Value must be a whole integer.";
+                    return false;
+                }
+                if (id.Equals("editor.fontSize", StringComparison.OrdinalIgnoreCase) && (val < 8 || val > 72))
+                {
+                    error = "Editor font size must be between 8 and 72.";
+                    return false;
+                }
+                if (id.Equals("editor.tabSize", StringComparison.OrdinalIgnoreCase) && (val < 1 || val > 16))
+                {
+                    error = "Editor tab size must be between 1 and 16.";
+                    return false;
+                }
+            }
+            error = "";
+            return true;
         }
 
         private void RenderKeyboardShortcuts(string query)

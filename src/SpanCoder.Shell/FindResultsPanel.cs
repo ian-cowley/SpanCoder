@@ -7,7 +7,9 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Glacier.Grep;
+using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
@@ -16,6 +18,7 @@ namespace SpanCoder.Shell
         private readonly ShellWindow _window;
         private readonly StackPanel _resultsPanel;
         private readonly TextBlock _summaryLabel;
+        private Action? _pendingNavCleanup;
 
         public FindResultsPanel(ShellWindow window)
         {
@@ -60,21 +63,130 @@ namespace SpanCoder.Shell
             Grid.SetRow(scrollViewer, 1);
         }
 
+        protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            base.OnDetachedFromVisualTree(e);
+            CancelPendingNavigation();
+        }
+
+        private void CancelPendingNavigation()
+        {
+            _pendingNavCleanup?.Invoke();
+            _pendingNavCleanup = null;
+        }
+
+        private void NavigateToMatch(string fullPath, int lineNumber)
+        {
+            CancelPendingNavigation();
+            int targetLine = Math.Max(0, lineNumber - 1);
+            string normalizedTarget;
+            try
+            {
+                normalizedTarget = Path.GetFullPath(fullPath);
+            }
+            catch
+            {
+                normalizedTarget = fullPath;
+            }
+
+            _window.LoadFile(fullPath);
+
+            var canvas = _window.ActiveCanvas;
+            if (canvas?.Document != null && !string.IsNullOrEmpty(canvas.Document.FilePath))
+            {
+                try
+                {
+                    if (Path.GetFullPath(canvas.Document.FilePath).Equals(normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _window.MoveCaretToLine(targetLine);
+                        _window.ReturnFocusToEditor();
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Ignore path normalization failures on synthetic doc paths
+                }
+            }
+
+            if (canvas == null)
+            {
+                return;
+            }
+
+            EventHandler<AvaloniaPropertyChangedEventArgs>? handler = null;
+            DispatcherTimer? timeoutTimer = null;
+
+            void Cleanup()
+            {
+                if (handler != null)
+                {
+                    canvas.PropertyChanged -= handler;
+                    handler = null;
+                }
+                timeoutTimer?.Stop();
+                if (_pendingNavCleanup == Cleanup)
+                {
+                    _pendingNavCleanup = null;
+                }
+            }
+
+            handler = (_, args) =>
+            {
+                if (args.Property == TextEditorCanvas.DocumentProperty &&
+                    args.NewValue is IDocumentView loadedDoc &&
+                    !string.IsNullOrEmpty(loadedDoc.FilePath))
+                {
+                    string loadedNorm;
+                    try
+                    {
+                        loadedNorm = Path.GetFullPath(loadedDoc.FilePath);
+                    }
+                    catch
+                    {
+                        loadedNorm = loadedDoc.FilePath;
+                    }
+
+                    if (loadedNorm.Equals(normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Cleanup();
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            _window.MoveCaretToLine(targetLine);
+                            _window.ReturnFocusToEditor();
+                        });
+                    }
+                }
+            };
+
+            _pendingNavCleanup = Cleanup;
+            canvas.PropertyChanged += handler;
+            timeoutTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            timeoutTimer.Tick += (_, _) => Cleanup();
+            timeoutTimer.Start();
+        }
+
         public void ClearResults()
         {
+            CancelPendingNavigation();
             _resultsPanel.Children.Clear();
             _summaryLabel.Text = "No search results to display.";
         }
 
-        public void DisplayResults(string query, List<SearchResult> results, string scanRoot)
+        public void DisplayResults(string query, List<SearchResult>? results, string scanRoot)
         {
+            CancelPendingNavigation();
             _resultsPanel.Children.Clear();
 
-            int totalMatches = results.Count;
-            var fileGroups = results.GroupBy(r => r.FilePath).ToList();
+            string safeQuery = query ?? string.Empty;
+            string safeRoot = scanRoot ?? string.Empty;
+            var safeResults = results ?? new List<SearchResult>();
+
+            int totalMatches = safeResults.Count;
+            var fileGroups = safeResults.GroupBy(r => r.FilePath ?? string.Empty).ToList();
             int totalFiles = fileGroups.Count;
 
-            _summaryLabel.Text = $"Find all \"{query}\", Subfolders, Find Results, Entire solution: {totalMatches} occurrence(s) found in {totalFiles} file(s)";
+            _summaryLabel.Text = $"Find all \"{safeQuery}\", Subfolders, Find Results, Entire solution: {totalMatches} occurrence(s) found in {totalFiles} file(s)";
 
             if (totalMatches == 0)
             {
@@ -91,7 +203,7 @@ namespace SpanCoder.Shell
             foreach (var group in fileGroups)
             {
                 string relPath = group.Key;
-                string fullPath = Path.Combine(scanRoot, relPath);
+                string fullPath = string.IsNullOrEmpty(safeRoot) ? relPath : Path.Combine(safeRoot, relPath);
                 string fileName = Path.GetFileName(relPath);
 
                 // File Header
@@ -112,7 +224,14 @@ namespace SpanCoder.Shell
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
                 fileHeader.Child = headerText;
-                fileHeader.PointerPressed += (s, e) => _window.LoadFile(fullPath);
+                fileHeader.PointerPressed += (s, e) =>
+                {
+                    if (e.GetCurrentPoint(fileHeader).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed)
+                    {
+                        _window.LoadFile(fullPath);
+                        e.Handled = true;
+                    }
+                };
                 _resultsPanel.Children.Add(fileHeader);
 
                 // Matching Lines
@@ -138,7 +257,7 @@ namespace SpanCoder.Shell
 
                     var contentLabel = new TextBlock
                     {
-                        Text = res.MatchContent.Trim(),
+                        Text = (res.MatchContent ?? string.Empty).Trim(),
                         Foreground = Brushes.LightGray,
                         FontSize = 11,
                         TextTrimming = TextTrimming.CharacterEllipsis
@@ -149,11 +268,14 @@ namespace SpanCoder.Shell
                     matchRow.PointerEntered += (s, e) => contentLabel.Foreground = Brushes.White;
                     matchRow.PointerExited += (s, e) => contentLabel.Foreground = Brushes.LightGray;
 
+                    int lineNumber = res.LineNumber;
                     matchRow.PointerPressed += (s, e) =>
                     {
-                        _window.LoadFile(fullPath);
-                        _window.MoveCaretToLine(res.LineNumber - 1);
-                        _window.ReturnFocusToEditor();
+                        if (e.GetCurrentPoint(matchRow).Properties.PointerUpdateKind == PointerUpdateKind.LeftButtonPressed)
+                        {
+                            NavigateToMatch(fullPath, lineNumber);
+                            e.Handled = true;
+                        }
                     };
 
                     _resultsPanel.Children.Add(matchRow);

@@ -58,19 +58,36 @@ namespace SpanCoder.Shell
             _isRunning = false;
             _cts.Cancel();
             _listener.Stop();
-            foreach (var client in _clients.Values)
-            {
-                try
-                {
-                    using var stopCloseCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                    client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", stopCloseCts.Token).Wait(1000);
-                }
-                catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException or AggregateException)
-                {
-                    SpanCoderDiagnostics.LogDebug($"[CollabServer] Client close during shutdown: {ex.Message}");
-                }
-            }
+            var clients = _clients.Values;
+            var snapshot = new List<WebSocket>(clients);
             _clients.Clear();
+
+            if (snapshot.Count > 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    foreach (var client in snapshot)
+                    {
+                        try
+                        {
+                            if (client.State == WebSocketState.Open || client.State == WebSocketState.CloseReceived)
+                            {
+                                using var stopCloseCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                                await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", stopCloseCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex) when (ex is WebSocketException or IOException or ObjectDisposedException or OperationCanceledException)
+                        {
+                            SpanCoderDiagnostics.LogDebug($"[CollabServer] Client close during shutdown: {ex.Message}");
+                        }
+                        finally
+                        {
+                            client.Dispose();
+                        }
+                    }
+                });
+            }
+
             SpanCoderDiagnostics.LogInformation("[CollabServer] Stopped.");
         }
 

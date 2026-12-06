@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
@@ -34,6 +35,7 @@ namespace SpanCoder.Shell
 
         public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
         protected void OnPropertyChanged(string name) => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(name));
+        internal void ClearSubscribers() => PropertyChanged = null;
     }
 
     public class ToolExecutionItem : System.ComponentModel.INotifyPropertyChanged
@@ -91,6 +93,7 @@ namespace SpanCoder.Shell
 
         public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
         protected void OnPropertyChanged(string name) => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(name));
+        internal void ClearSubscribers() => PropertyChanged = null;
     }
 
     public class AiChatPanel : Grid
@@ -111,6 +114,7 @@ namespace SpanCoder.Shell
         private readonly TextBox _inputTextBox;
         private readonly Button _sendButton;
         private readonly Button _stopButton;
+        private readonly Button _clearButton;
         private readonly TextBlock _statusLabel;
 
         private ChatMessageItem? _currentAssistantMessage;
@@ -201,14 +205,6 @@ namespace SpanCoder.Shell
                         VerticalAlignment = VerticalAlignment.Stretch
                     };
 
-                    msg.PropertyChanged += (s, e) =>
-                    {
-                        if (e.PropertyName == nameof(ChatMessageItem.Content))
-                        {
-                            contentContainer.Content = RenderMarkdown(msg.Content);
-                        }
-                    };
-
                     var stack = new StackPanel { Spacing = 2, HorizontalAlignment = HorizontalAlignment.Stretch };
                     stack.Children.Add(title);
                     stack.Children.Add(contentContainer);
@@ -224,6 +220,23 @@ namespace SpanCoder.Shell
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
                     border.Child = stack;
+
+                    System.ComponentModel.PropertyChangedEventHandler msgPropHandler = (s, e) =>
+                    {
+                        if (e.PropertyName == nameof(ChatMessageItem.Content))
+                        {
+                            contentContainer.Content = RenderMarkdown(msg.Content);
+                        }
+                    };
+                    msg.PropertyChanged += msgPropHandler;
+                    border.AttachedToVisualTree += (_, _) =>
+                    {
+                        msg.PropertyChanged -= msgPropHandler;
+                        msg.PropertyChanged += msgPropHandler;
+                        contentContainer.Content = RenderMarkdown(msg.Content);
+                    };
+                    border.DetachedFromVisualTree += (_, _) => msg.PropertyChanged -= msgPropHandler;
+
                     return border;
                 }
                 else if (item is ToolExecutionItem tool)
@@ -355,7 +368,23 @@ namespace SpanCoder.Shell
 
                     approvePanel.Children.Add(buttonRow);
 
-                    tool.PropertyChanged += (s, e) =>
+                    var stack = new StackPanel();
+                    stack.Children.Add(headerGrid);
+                    stack.Children.Add(outputScroll);
+                    stack.Children.Add(approvePanel);
+
+                    var border = new Border
+                    {
+                        Background = new SolidColorBrush(Color.Parse("#1A1A1E")),
+                        BorderBrush = new SolidColorBrush(Color.Parse("#2D2D32")),
+                        BorderThickness = new Thickness(1, 1, 1, 1),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(8),
+                        Margin = new Thickness(2, 4)
+                    };
+                    border.Child = stack;
+
+                    System.ComponentModel.PropertyChangedEventHandler toolPropHandler = (s, e) =>
                     {
                         if (e.PropertyName == nameof(ToolExecutionItem.Status))
                         {
@@ -376,22 +405,14 @@ namespace SpanCoder.Shell
                             outputScroll.IsVisible = tool.IsExpanded && tool.HasOutput;
                         }
                     };
-
-                    var stack = new StackPanel();
-                    stack.Children.Add(headerGrid);
-                    stack.Children.Add(outputScroll);
-                    stack.Children.Add(approvePanel);
-
-                    var border = new Border
+                    tool.PropertyChanged += toolPropHandler;
+                    border.AttachedToVisualTree += (_, _) =>
                     {
-                        Background = new SolidColorBrush(Color.Parse("#1A1A1E")),
-                        BorderBrush = new SolidColorBrush(Color.Parse("#2D2D32")),
-                        BorderThickness = new Thickness(1, 1, 1, 1),
-                        CornerRadius = new CornerRadius(4),
-                        Padding = new Thickness(8),
-                        Margin = new Thickness(2, 4)
+                        tool.PropertyChanged -= toolPropHandler;
+                        tool.PropertyChanged += toolPropHandler;
                     };
-                    border.Child = stack;
+                    border.DetachedFromVisualTree += (_, _) => tool.PropertyChanged -= toolPropHandler;
+
                     return border;
                 }
 
@@ -460,6 +481,7 @@ namespace SpanCoder.Shell
                 Foreground = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.Parse("#2D2D2D"))
             };
+            AutomationProperties.SetAutomationId(_inputTextBox, "AiChat.PromptInput");
             _inputTextBox.KeyDown += (s, e) =>
             {
                 if (e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.None)
@@ -471,10 +493,11 @@ namespace SpanCoder.Shell
             inputGrid.Children.Add(_inputTextBox);
             Grid.SetRow(_inputTextBox, 1);
 
-            // Row 2: Send & Stop buttons
+            // Row 2: Send, Stop & Clear buttons
             var buttonsGrid = new Grid();
             buttonsGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
             buttonsGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+            buttonsGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
             _sendButton = new Button
             {
@@ -485,6 +508,7 @@ namespace SpanCoder.Shell
                 Foreground = Brushes.White,
                 Margin = new Thickness(4)
             };
+            AutomationProperties.SetAutomationId(_sendButton, "AiChat.SendButton");
             _sendButton.Click += (s, e) => SendCurrentMessage();
             buttonsGrid.Children.Add(_sendButton);
             Grid.SetColumn(_sendButton, 0);
@@ -499,9 +523,25 @@ namespace SpanCoder.Shell
                 Margin = new Thickness(4),
                 IsEnabled = false
             };
+            AutomationProperties.SetAutomationId(_stopButton, "AiChat.StopButton");
             _stopButton.Click += (s, e) => StopActiveAgent();
             buttonsGrid.Children.Add(_stopButton);
             Grid.SetColumn(_stopButton, 1);
+
+            _clearButton = new Button
+            {
+                Content = "Clear",
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                Background = new SolidColorBrush(Color.Parse("#3E3E42")),
+                Foreground = Brushes.White,
+                Padding = new Thickness(10, 4),
+                Margin = new Thickness(4)
+            };
+            AutomationProperties.SetAutomationId(_clearButton, "AiChat.ClearButton");
+            _clearButton.Click += (s, e) => ClearChat();
+            buttonsGrid.Children.Add(_clearButton);
+            Grid.SetColumn(_clearButton, 2);
 
             inputGrid.Children.Add(buttonsGrid);
             Grid.SetRow(buttonsGrid, 2);
@@ -730,12 +770,26 @@ namespace SpanCoder.Shell
             SetRunningState(false);
         }
 
+        public void ClearChat()
+        {
+            if (_isRunning) return;
+            foreach (var item in _chatItems)
+            {
+                if (item is ChatMessageItem msg) msg.ClearSubscribers();
+                else if (item is ToolExecutionItem tool) tool.ClearSubscribers();
+            }
+            _currentAssistantMessage = null;
+            _chatItems.Clear();
+            ScrollToEnd();
+        }
+
         private void SetRunningState(bool running)
         {
             _isRunning = running;
             _inputTextBox.IsEnabled = !running;
             _sendButton.IsEnabled = !running;
             _stopButton.IsEnabled = running;
+            _clearButton.IsEnabled = !running;
             _statusLabel.Text = running ? "Running..." : "Idle";
         }
 
@@ -760,6 +814,15 @@ namespace SpanCoder.Shell
 
                     if (!string.IsNullOrEmpty(response.Error))
                     {
+                        if (_currentAssistantMessage != null)
+                        {
+                            if (string.IsNullOrEmpty(_currentAssistantMessage.Content))
+                            {
+                                _currentAssistantMessage.ClearSubscribers();
+                                _chatItems.Remove(_currentAssistantMessage);
+                            }
+                            _currentAssistantMessage = null;
+                        }
                         AddErrorMessage(response.Error);
                         SetRunningState(false);
                         return;
@@ -1097,12 +1160,17 @@ namespace SpanCoder.Shell
                     }
                 }
 
-                // 4. Default: accumulate plain text
+                // 4. Default: accumulate plain text; emit unmatched special character literally and advance
                 int nextSpecial = text.IndexOfAny(new[] { '*', '_', '`' }, i);
                 if (nextSpecial == -1)
                 {
                     textBlock.Inlines.Add(new Avalonia.Controls.Documents.Run(text.Substring(i)));
                     break;
+                }
+                else if (nextSpecial == i)
+                {
+                    textBlock.Inlines.Add(new Avalonia.Controls.Documents.Run(text[i].ToString()));
+                    i++;
                 }
                 else
                 {

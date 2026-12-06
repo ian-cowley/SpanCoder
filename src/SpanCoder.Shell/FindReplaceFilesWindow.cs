@@ -6,11 +6,13 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Glacier.Grep;
 using SpanCoder.Contracts;
 
@@ -33,18 +35,15 @@ namespace SpanCoder.Shell
         private readonly CheckBox _regexCheck;
 
         private readonly ComboBox _lookInCombo;
-        private readonly CheckBox _externalItemsCheck;
-        private readonly CheckBox _miscFilesCheck;
-
         private readonly TextBox _fileTypesCombo;
-        private readonly CheckBox _appendResultsCheck;
-        private readonly ComboBox _resultsWindowCombo;
+        private readonly TextBlock _statusText;
 
         private readonly Button _findPrevBtn;
         private readonly Button _findNextBtn;
         private readonly Button _skipFileBtn;
         private readonly Button _findAllBtn;
         private readonly Button _replaceAllBtn;
+        private readonly Button _closeBtn;
 
         private bool _isReplaceMode;
         private List<SearchResult> _searchResults = new();
@@ -55,6 +54,7 @@ namespace SpanCoder.Shell
         {
             _owner = owner;
             Title = "Find and Replace";
+            AutomationProperties.SetAutomationId(this, "FindFiles.Window");
             Width = 520;
             Height = showReplace ? 530 : 500;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -113,6 +113,7 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 CaretBrush = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_findBox, "FindFiles.FindBox");
             _findBox.KeyDown += OnInputKeyDown;
             _findBox.TextChanged += (s, e) => ClearSearchCache();
             contentStack.Children.Add(_findBox);
@@ -132,6 +133,8 @@ namespace SpanCoder.Shell
                 VerticalContentAlignment = VerticalAlignment.Center,
                 CaretBrush = Brushes.White
             };
+            AutomationProperties.SetAutomationId(_replaceBox, "FindFiles.ReplaceBox");
+            _replaceBox.KeyDown += OnInputKeyDown;
             _replaceRow.Children.Add(_replaceBox);
             contentStack.Children.Add(_replaceRow);
 
@@ -170,40 +173,44 @@ namespace SpanCoder.Shell
             };
             _lookInCombo.Items.Add("Entire solution");
             _lookInCombo.SelectedIndex = 0;
+            _lookInCombo.SelectionChanged += (s, e) => ClearSearchCache();
             lookInRow.Children.Add(_lookInCombo);
             Grid.SetColumn(_lookInCombo, 1);
 
             var browseBtn = new Button
             {
-                Content = "📁",
+                Content = new Avalonia.Controls.Shapes.Path
+                {
+                    Width = 14,
+                    Height = 14,
+                    Stretch = Stretch.Uniform,
+                    Fill = Brushes.LightGray,
+                    Data = StreamGeometry.Parse("M10,4 H4 C2.9,4 2,4.9 2,6 V18 C2,19.1 2.9,20 4,20 H20 C21.1,20 22,19.1 22,18 V8 C22,6.9 21.1,6 20,6 H12 L10,4 Z")
+                },
                 Background = new SolidColorBrush(Color.Parse("#2D2D30")),
                 Foreground = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.Parse("#3F3F46")),
                 BorderThickness = new Thickness(1),
-                Width = 24,
+                Width = 28,
                 Height = 24,
+                Padding = new Thickness(0),
                 Margin = new Thickness(4, 0, 0, 0),
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand)
             };
+            ToolTip.SetTip(browseBtn, "Browse folder...");
+            AutomationProperties.SetAutomationId(browseBtn, "FindFiles.BrowseButton");
+            AutomationProperties.SetName(browseBtn, "Browse Folder");
+            browseBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(BrowseLookInFolderAsync(), nameof(BrowseLookInFolderAsync));
             lookInRow.Children.Add(browseBtn);
             Grid.SetColumn(browseBtn, 2);
             contentStack.Children.Add(lookInRow);
-
-            // Indented sub-options under Look in
-            var lookInOptions = new StackPanel { Margin = new Thickness(90, 0, 0, 0), Spacing = 2 };
-            _externalItemsCheck = new CheckBox { Content = "Include external items", FontSize = 12 };
-            _miscFilesCheck = new CheckBox { Content = "Include miscellaneous files", FontSize = 12 };
-            lookInOptions.Children.Add(_externalItemsCheck);
-            lookInOptions.Children.Add(_miscFilesCheck);
-            contentStack.Children.Add(lookInOptions);
 
             // File types Row
             var fileTypesRow = new Grid { Margin = new Thickness(0, 5, 0, 0) };
             fileTypesRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(90)));
             fileTypesRow.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
-            fileTypesRow.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
             var fileTypesLabel = new TextBlock { Text = "File types", VerticalAlignment = VerticalAlignment.Center, FontSize = 12, Foreground = Brushes.LightGray };
             fileTypesRow.Children.Add(fileTypesLabel);
@@ -220,66 +227,21 @@ namespace SpanCoder.Shell
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 Text = "!*\\bin\\*;!*\\obj\\*;!*.*\\*"
             };
+            _fileTypesCombo.TextChanged += (s, e) => ClearSearchCache();
             fileTypesRow.Children.Add(_fileTypesCombo);
             Grid.SetColumn(_fileTypesCombo, 1);
-
-            var settingsBtn = new Button
-            {
-                Content = "⚙",
-                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
-                Foreground = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.Parse("#3F3F46")),
-                BorderThickness = new Thickness(1),
-                Width = 24,
-                Height = 24,
-                Margin = new Thickness(4, 0, 0, 0),
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                VerticalContentAlignment = VerticalAlignment.Center,
-                Cursor = new Cursor(StandardCursorType.Hand)
-            };
-            fileTypesRow.Children.Add(settingsBtn);
-            Grid.SetColumn(settingsBtn, 2);
             contentStack.Children.Add(fileTypesRow);
 
-            // Indented link under File types
-            var fileTypesLinkPanel = new StackPanel { Margin = new Thickness(90, 0, 0, 0) };
-            var linkLabel = new TextBlock
+            _statusText = new TextBlock
             {
-                Text = "Configure global exclusion settings",
-                Foreground = new SolidColorBrush(Color.Parse("#81D4FA")),
+                Text = "",
+                Foreground = Brushes.IndianRed,
                 FontSize = 11,
-                Cursor = new Cursor(StandardCursorType.Hand),
-                TextDecorations = TextDecorations.Underline
+                TextWrapping = TextWrapping.Wrap,
+                IsVisible = false,
+                Margin = new Thickness(0, 4, 0, 0)
             };
-            fileTypesLinkPanel.Children.Add(linkLabel);
-            contentStack.Children.Add(fileTypesLinkPanel);
-
-            // Append results & output ComboBox row
-            var resultsRow = new Grid { Margin = new Thickness(0, 5, 0, 0) };
-            resultsRow.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(90))); // spacer
-            resultsRow.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));     // Append results check
-            resultsRow.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));     // Results window combo
-
-            _appendResultsCheck = new CheckBox { Content = "Append results", FontSize = 12, Margin = new Thickness(0, 0, 10, 0) };
-            resultsRow.Children.Add(_appendResultsCheck);
-            Grid.SetColumn(_appendResultsCheck, 1);
-
-            _resultsWindowCombo = new ComboBox
-            {
-                Background = new SolidColorBrush(Color.Parse("#333337")),
-                Foreground = Brushes.White,
-                BorderBrush = new SolidColorBrush(Color.Parse("#3F3F46")),
-                BorderThickness = new Thickness(1),
-                Height = 24,
-                FontSize = 12,
-                HorizontalAlignment = HorizontalAlignment.Stretch
-            };
-            _resultsWindowCombo.Items.Add("New Window");
-            _resultsWindowCombo.Items.Add("Find Results 1");
-            _resultsWindowCombo.SelectedIndex = 1;
-            resultsRow.Children.Add(_resultsWindowCombo);
-            Grid.SetColumn(_resultsWindowCombo, 2);
-            contentStack.Children.Add(resultsRow);
+            contentStack.Children.Add(_statusText);
 
             mainGrid.Children.Add(contentStack);
             Grid.SetRow(contentStack, 1);
@@ -294,13 +256,15 @@ namespace SpanCoder.Shell
 
             _findPrevBtn = CreateStandardButton("Find Previous", () => SpanCoderDiagnostics.FireAndForget(FindPreviousAsync(), nameof(FindPreviousAsync)));
             _findNextBtn = CreateStandardButton("Find Next", () => SpanCoderDiagnostics.FireAndForget(FindNextAsync(), nameof(FindNextAsync)));
-            _skipFileBtn = CreateStandardButton("Skip File", () => { });
+            _skipFileBtn = CreateStandardButton("Skip File", () => SpanCoderDiagnostics.FireAndForget(SkipFileAsync(), nameof(SkipFileAsync)));
 
             leftButtonsStack.Children.Add(_findPrevBtn);
             leftButtonsStack.Children.Add(_findNextBtn);
             leftButtonsStack.Children.Add(_skipFileBtn);
             bottomButtonsGrid.Children.Add(leftButtonsStack);
             Grid.SetColumn(leftButtonsStack, 0);
+
+            var rightButtonsStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
 
             // Find All / Replace All (purple highlight accent)
             _findAllBtn = new Button
@@ -311,14 +275,14 @@ namespace SpanCoder.Shell
                 BorderBrush = Brushes.Transparent,
                 Height = 26,
                 FontSize = 12,
-                Padding = new Thickness(20, 0, 20, 0),
+                Padding = new Thickness(16, 0, 16, 0),
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand),
                 IsVisible = !showReplace
             };
+            AutomationProperties.SetAutomationId(_findAllBtn, "FindFiles.SearchButton");
             _findAllBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(TriggerSearchAllAsync(), nameof(TriggerSearchAllAsync));
-            bottomButtonsGrid.Children.Add(_findAllBtn);
-            Grid.SetColumn(_findAllBtn, 2);
+            rightButtonsStack.Children.Add(_findAllBtn);
 
             _replaceAllBtn = new Button
             {
@@ -328,26 +292,48 @@ namespace SpanCoder.Shell
                 BorderBrush = Brushes.Transparent,
                 Height = 26,
                 FontSize = 12,
-                Padding = new Thickness(20, 0, 20, 0),
+                Padding = new Thickness(16, 0, 16, 0),
                 VerticalContentAlignment = VerticalAlignment.Center,
                 Cursor = new Cursor(StandardCursorType.Hand),
                 IsVisible = showReplace
             };
-            _replaceAllBtn.Click += (s, e) => ExecuteReplaceAll();
-            bottomButtonsGrid.Children.Add(_replaceAllBtn);
-            Grid.SetColumn(_replaceAllBtn, 2);
+            AutomationProperties.SetAutomationId(_replaceAllBtn, "FindFiles.ReplaceAllButton");
+            _replaceAllBtn.Click += (s, e) => SpanCoderDiagnostics.FireAndForget(ExecuteReplaceAllAsync(), nameof(ExecuteReplaceAllAsync));
+            rightButtonsStack.Children.Add(_replaceAllBtn);
+
+            _closeBtn = CreateStandardButton("Close", () => Close());
+            AutomationProperties.SetAutomationId(_closeBtn, "FindFiles.CloseButton");
+            rightButtonsStack.Children.Add(_closeBtn);
+
+            bottomButtonsGrid.Children.Add(rightButtonsStack);
+            Grid.SetColumn(rightButtonsStack, 2);
 
             mainGrid.Children.Add(bottomButtonsGrid);
             Grid.SetRow(bottomButtonsGrid, 2);
 
             Content = mainGrid;
 
+            // Handle Escape at Window level regardless of focused child control
+            KeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape)
+                {
+                    Close();
+                    e.Handled = true;
+                }
+            };
+
             // Set mode initially
             _isReplaceMode = showReplace;
 
-            // Auto-focus search text
+            // Auto-focus search text and select all when opened/focused
             var selected = selectedText(owner);
             FocusSearch(selected, showReplace);
+            Opened += (s, e) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                _findBox.Focus();
+                _findBox.SelectAll();
+            });
         }
 
         public void FocusSearch(string? initialText, bool showReplace)
@@ -413,7 +399,7 @@ namespace SpanCoder.Shell
             {
                 if (_isReplaceMode)
                 {
-                    ExecuteReplaceAll();
+                    SpanCoderDiagnostics.FireAndForget(ExecuteReplaceAllAsync(), nameof(ExecuteReplaceAllAsync));
                 }
                 else
                 {
@@ -421,6 +407,40 @@ namespace SpanCoder.Shell
                 }
                 e.Handled = true;
             }
+        }
+
+        private async Task BrowseLookInFolderAsync()
+        {
+            var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "Select Folder to Search",
+                AllowMultiple = false
+            });
+
+            if (folders != null && folders.Count > 0)
+            {
+                string path = folders[0].Path.LocalPath;
+                if (!_lookInCombo.Items.Contains(path))
+                {
+                    _lookInCombo.Items.Add(path);
+                }
+                _lookInCombo.SelectedItem = path;
+                ClearSearchCache();
+            }
+        }
+
+        private string? ResolveScanRoot()
+        {
+            if (_lookInCombo.SelectedItem is string selected &&
+                !string.Equals(selected, "Entire solution", StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(selected))
+            {
+                return selected;
+            }
+
+            string? wsPath = _owner.WorkspaceRootPath;
+            if (string.IsNullOrEmpty(wsPath)) return null;
+            return File.Exists(wsPath) ? (Path.GetDirectoryName(wsPath) ?? wsPath) : wsPath;
         }
 
         private void ClearSearchCache()
@@ -461,11 +481,38 @@ namespace SpanCoder.Shell
             NavigateToResult(_searchResults[_currentResultIndex]);
         }
 
+        private async Task SkipFileAsync()
+        {
+            bool hasResults = await RunSearchIfNeeded();
+            if (!hasResults) return;
+
+            if (_currentResultIndex < 0 || _currentResultIndex >= _searchResults.Count)
+            {
+                _currentResultIndex = 0;
+                NavigateToResult(_searchResults[0]);
+                return;
+            }
+
+            string currentFile = _searchResults[_currentResultIndex].FilePath;
+            for (int offset = 1; offset <= _searchResults.Count; offset++)
+            {
+                int idx = (_currentResultIndex + offset) % _searchResults.Count;
+                if (!string.Equals(_searchResults[idx].FilePath, currentFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    _currentResultIndex = idx;
+                    NavigateToResult(_searchResults[idx]);
+                    return;
+                }
+            }
+
+            _currentResultIndex = (_currentResultIndex + 1) % _searchResults.Count;
+            NavigateToResult(_searchResults[_currentResultIndex]);
+        }
+
         private void NavigateToResult(SearchResult res)
         {
-            string? wsPath = _owner.WorkspaceRootPath;
-            if (string.IsNullOrEmpty(wsPath)) return;
-            string scanRoot = File.Exists(wsPath) ? (Path.GetDirectoryName(wsPath) ?? wsPath) : wsPath;
+            string? scanRoot = ResolveScanRoot();
+            if (string.IsNullOrEmpty(scanRoot)) return;
             string fullPath = Path.Combine(scanRoot, res.FilePath);
 
             _owner.LoadFile(fullPath);
@@ -475,26 +522,38 @@ namespace SpanCoder.Shell
 
         private async Task SearchWorkspaceInternal()
         {
+            _statusText.IsVisible = false;
+            _statusText.Text = "";
+
             string query = _findBox.Text ?? "";
             if (string.IsNullOrEmpty(query)) return;
 
-            string? wsPath = _owner.WorkspaceRootPath;
-            if (string.IsNullOrEmpty(wsPath)) return;
-
-            string scanRoot = wsPath;
-            if (File.Exists(wsPath))
-            {
-                scanRoot = Path.GetDirectoryName(wsPath) ?? wsPath;
-            }
+            string? scanRoot = ResolveScanRoot();
+            if (string.IsNullOrEmpty(scanRoot)) return;
 
             bool isRegex = _regexCheck.IsChecked == true;
             bool matchWholeWord = _wholeWordCheck.IsChecked == true;
             bool caseSensitive = _caseSensitiveCheck.IsChecked == true;
 
+            if (isRegex)
+            {
+                try
+                {
+                    _ = new Regex(query);
+                }
+                catch (ArgumentException ex)
+                {
+                    _searchResults.Clear();
+                    _statusText.Text = $"Invalid regular expression: {ex.Message}";
+                    _statusText.IsVisible = true;
+                    return;
+                }
+            }
+
             if (matchWholeWord)
             {
                 string escapedQuery = isRegex ? query : Regex.Escape(query);
-                query = $"\\b{escapedQuery}\\b";
+                query = $"\\b(?:{escapedQuery})\\b";
                 isRegex = true;
             }
 
@@ -559,8 +618,11 @@ namespace SpanCoder.Shell
             _owner.DisplayWorkspaceSearchResults(_findBox.Text ?? "", _searchResults);
         }
 
-        private void ExecuteReplaceAll()
+        private async Task ExecuteReplaceAllAsync()
         {
+            _statusText.IsVisible = false;
+            _statusText.Text = "";
+
             string find = _findBox.Text ?? "";
             string replace = _replaceBox.Text ?? "";
 
@@ -569,16 +631,24 @@ namespace SpanCoder.Shell
             bool isRegex = _regexCheck.IsChecked == true;
             bool matchWholeWord = _wholeWordCheck.IsChecked == true;
             bool caseSensitive = _caseSensitiveCheck.IsChecked == true;
+            string? fileFilter = _fileTypesCombo.Text;
 
-            string searchPattern = find;
-            if (matchWholeWord)
+            if (isRegex)
             {
-                string escapedQuery = isRegex ? find : Regex.Escape(find);
-                searchPattern = $"\\b{escapedQuery}\\b";
+                try
+                {
+                    _ = new Regex(find);
+                }
+                catch (ArgumentException ex)
+                {
+                    _statusText.Text = $"Invalid regular expression: {ex.Message}";
+                    _statusText.IsVisible = true;
+                    return;
+                }
             }
 
-            _owner.ReplaceWorkspaceMatches(searchPattern, replace, caseSensitive);
-            SpanCoderDiagnostics.FireAndForget(TriggerSearchAllAsync(), nameof(TriggerSearchAllAsync));
+            await _owner.ReplaceWorkspaceMatchesAsync(find, replace, caseSensitive, matchWholeWord, isRegex, fileFilter);
+            await TriggerSearchAllAsync();
         }
     }
 }

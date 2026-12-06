@@ -60,18 +60,29 @@ namespace SpanCoder.Shell
         {
             _isConnected = false;
             _cts.Cancel();
-            if (_webSocket != null)
+            var ws = _webSocket;
+            _webSocket = null;
+            if (ws != null)
             {
-                try
+                _ = Task.Run(async () =>
                 {
-                    _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", CancellationToken.None).Wait(1000);
-                }
-                catch (Exception ex) when (ex is WebSocketException or System.IO.IOException or ObjectDisposedException or OperationCanceledException or AggregateException)
-                {
-                    SpanCoderDiagnostics.LogDebug($"[CollabClient] Close during disconnect: {ex.Message}");
-                }
-                _webSocket.Dispose();
-                _webSocket = null;
+                    try
+                    {
+                        if (ws.State == WebSocketState.Open || ws.State == WebSocketState.CloseReceived)
+                        {
+                            using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Disconnecting", closeCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (ex is WebSocketException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)
+                    {
+                        SpanCoderDiagnostics.LogDebug($"[CollabClient] Close during disconnect: {ex.Message}");
+                    }
+                    finally
+                    {
+                        ws.Dispose();
+                    }
+                });
             }
         }
 

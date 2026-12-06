@@ -139,14 +139,16 @@ namespace SpanCoder.Shell
                 }
 
                 sb.Append(text);
+                bool trimmed = false;
                 if (sb.Length > 150000)
                 {
                     sb.Remove(0, sb.Length - 100000);
+                    trimmed = true;
                 }
 
                 if (string.Equals(channel, _activeChannel, StringComparison.OrdinalIgnoreCase))
                 {
-                    _textBox.Text = (_textBox.Text ?? "") + text;
+                    _textBox.Text = trimmed ? sb.ToString() : (_textBox.Text ?? "") + text;
                     _textBox.CaretIndex = _textBox.Text.Length;
                 }
             });

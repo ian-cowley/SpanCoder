@@ -10,7 +10,7 @@ using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
-    public class PerformanceGraphsControl : Control
+    public class PerformanceGraphsControl : Control, IDisposable
     {
         private readonly Queue<double> _cpuHistory = new();
         private readonly Queue<double> _memHistory = new();
@@ -18,6 +18,7 @@ namespace SpanCoder.Shell
         private TimeSpan _lastCpuTime = TimeSpan.Zero;
         private DateTime _lastTime = DateTime.MinValue;
         private readonly int _maxPoints = 60;
+        private bool _isDisposed;
 
         private double _currentCpu = 0.0;
         private double _currentMem = 0.0;
@@ -54,6 +55,30 @@ namespace SpanCoder.Shell
                 _lastCpuTime = TimeSpan.Zero;
                 _lastTime = DateTime.UtcNow;
             }
+        }
+
+        protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            base.OnAttachedToVisualTree(e);
+            if (!_isDisposed && !_timer.IsEnabled)
+            {
+                _lastTime = DateTime.UtcNow;
+                _timer.Start();
+            }
+        }
+
+        protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            base.OnDetachedFromVisualTree(e);
+            _timer.Stop();
+        }
+
+        public void Dispose()
+        {
+            if (_isDisposed) return;
+            _isDisposed = true;
+            _timer.Tick -= Timer_Tick;
+            _timer.Stop();
         }
 
         private void Timer_Tick(object? sender, EventArgs e)

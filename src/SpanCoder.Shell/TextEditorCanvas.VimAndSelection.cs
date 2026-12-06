@@ -122,6 +122,10 @@ namespace SpanCoder.Shell
             }
             LogHelper.Log($"[TextEditorCanvas] AdjustCaretsForBatch: afterMainOffset={GetCaretAbsoluteOffset()}, extraCaretsCount={_extraCarets.Count}");
 
+            if (!string.IsNullOrEmpty(_searchQuery))
+            {
+                RefreshSearchMatches();
+            }
             InvalidateVisual();
         }
 

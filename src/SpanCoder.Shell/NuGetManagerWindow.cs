@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -32,6 +33,8 @@ namespace SpanCoder.Shell
         private readonly List<PackageItem> _updatesList = new();
         private readonly List<NuGetApiClient.PackageData> _searchResults = new();
         private CancellationTokenSource? _searchCts;
+        private bool _userSelectedTab;
+        private bool _isClosed;
 
         // UI Controls
         private readonly StackPanel _tabPanel;
@@ -77,6 +80,7 @@ namespace SpanCoder.Shell
             LogHelper.Log($"[NuGetManager] Constructing window for {_projectPath}");
 
             Title = $"NuGet Package Manager: {_projectName}";
+            AutomationProperties.SetAutomationId(this, "NuGet.Window");
             Width = 900;
             Height = 650;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -148,6 +152,7 @@ namespace SpanCoder.Shell
                 Padding = new Thickness(6, 4),
                 FontSize = 12
             };
+            AutomationProperties.SetAutomationId(_searchBox, "NuGet.SearchBox");
             _searchBox.KeyDown += (s, e) =>
             {
                 if (e.Key == Key.Enter) ExecuteSearch();
@@ -300,13 +305,26 @@ namespace SpanCoder.Shell
             _ = Task.Run(async () =>
             {
                 await LoadAllInstalledPackagesAsync();
+                if (_isClosed) return;
                 
-                // Switch tab on UI thread
+                // Switch tab on UI thread unless user already navigated
                 Dispatcher.UIThread.Post(() =>
                 {
-                    SwitchTab(TabType.Browse);
+                    if (!_isClosed && !_userSelectedTab)
+                    {
+                        SwitchTab(TabType.Browse);
+                    }
                 });
             });
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            _searchCts?.Cancel();
+            _searchCts?.Dispose();
+            _searchCts = null;
+            base.OnClosed(e);
         }
 
         private Button CreateTabButton(string text, TabType tabType)
@@ -322,7 +340,11 @@ namespace SpanCoder.Shell
                 FontSize = 13,
                 FontWeight = FontWeight.SemiBold
             };
-            btn.Click += (s, e) => SwitchTab(tabType);
+            btn.Click += (s, e) =>
+            {
+                _userSelectedTab = true;
+                SwitchTab(tabType);
+            };
             return btn;
         }
 
@@ -370,6 +392,7 @@ namespace SpanCoder.Shell
 
             // Cancel any pending search
             _searchCts?.Cancel();
+            _searchCts?.Dispose();
             _searchCts = new CancellationTokenSource();
             var token = _searchCts.Token;
 
@@ -380,13 +403,13 @@ namespace SpanCoder.Shell
 
             Task.Run(async () =>
             {
-                var results = await NuGetApiClient.SearchPackagesAsync(query, prerelease);
+                var results = await NuGetApiClient.SearchPackagesAsync(query, prerelease, ct: token);
                 
-                if (token.IsCancellationRequested) return;
+                if (_isClosed || token.IsCancellationRequested) return;
 
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (token.IsCancellationRequested) return;
+                    if (_isClosed || token.IsCancellationRequested) return;
                     if (_currentTab != TabType.Browse) return;
 
                     _searchResults.Clear();
@@ -394,7 +417,7 @@ namespace SpanCoder.Shell
                     ShowLoadingIndicator(false);
                     UpdatePackageListUI();
                 });
-            });
+            }, token);
         }
 
         private async Task RefreshAllAsync()

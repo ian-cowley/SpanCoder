@@ -117,6 +117,60 @@ namespace SpanCoder.Shell
             }
         }
 
+        public void Refresh()
+        {
+            if (string.IsNullOrEmpty(_rootPath))
+            {
+                return;
+            }
+
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var expandedTags = new HashSet<string>(comparer);
+            CollectExpandedTags(_rootItems, expandedTags);
+
+            SetRootPath(_rootPath);
+            RestoreExpandedTags(_rootItems, expandedTags);
+        }
+
+        private static void CollectExpandedTags(IEnumerable<TreeViewItem> items, HashSet<string> expandedTags)
+        {
+            foreach (var item in items)
+            {
+                if (item.IsExpanded && item.Tag is string tag && !string.IsNullOrEmpty(tag))
+                {
+                    expandedTags.Add(tag);
+                }
+
+                if (item.ItemsSource is IEnumerable<TreeViewItem> children)
+                {
+                    CollectExpandedTags(children, expandedTags);
+                }
+            }
+        }
+
+        private static void RestoreExpandedTags(IEnumerable<TreeViewItem> items, HashSet<string> expandedTags)
+        {
+            foreach (var item in items)
+            {
+                if (item.Tag is string tag && expandedTags.Contains(tag))
+                {
+                    item.IsExpanded = true;
+                }
+
+                if (item.ItemsSource is IEnumerable<TreeViewItem> children)
+                {
+                    RestoreExpandedTags(children, expandedTags);
+                }
+            }
+        }
+
+        internal static string GetDisplayNameForPath(string path)
+        {
+            string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string name = Path.GetFileName(trimmed);
+            return string.IsNullOrEmpty(name) ? path : name;
+        }
+
         private void LoadSlnx(string path)
         {
             string solutionDir = Path.GetDirectoryName(path) ?? "";
@@ -396,7 +450,7 @@ namespace SpanCoder.Shell
                 }
             }
 
-            var panel = CreateNodeHeader(Path.GetFileName(path), iconPath, iconColor);
+            var panel = CreateNodeHeader(GetDisplayNameForPath(path), iconPath, iconColor);
 
             var item = new TreeViewItem
             {

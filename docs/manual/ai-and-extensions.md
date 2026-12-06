@@ -8,7 +8,7 @@ All LLM API calls and tool executions run asynchronously inside `SpanCoder.Engin
 
 ### Supported Providers & Encrypted API Keys (`DpapiHelper`)
 
-Configure `ai.provider` (`OpenAI`, `Gemini`, or `Ollama`), model name, and API key in **Tools -> Options** (`Ctrl+,`):
+Configure `ai.provider` (`OpenAI`, `Gemini`, or `Ollama`), model name, and masked API key (`PasswordChar`) in **File -> Settings** (`Ctrl+,`), and use the **Clear** button in `AiChatPanel` to reset the conversation:
 
 - **Windows**: Keys are encrypted using Windows DPAPI (`CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`) before saving to `settings.json`.
 - **Linux / macOS / WSL**: Falls back to AES encryption with a random IV and magic header in `DpapiHelper`.
@@ -114,7 +114,7 @@ Extensions can be inspected, installed, uninstalled, and configured dynamically 
 
 1. **`SpanCoder.Extensions.Languages` (`languages-extension`)**: Registers syntax rules (`keywords`, `types`, `lineComment`, `blockCommentStart`/`End`) for `.py`, `.cpp`, `.rs`, `.go`, `.c`, `.cc`, `.h`, `.hpp`, and `.java`, plus the `languages.cargoBuild` command, status bar item (`languages-status`), and `languages-extension.enableFormatting` setting.
 2. **`SpanCoder.Extensions.Prettier` (`prettier-extension`)**: Registers `.js`, `.json`, and `.css` document formatting (`prettier.format` command and `prettier-extension.prettierPath` setting) over a 3-second TCP timeout guard, invoking `npx prettier` when available or a built-in brace indenter fallback. Trigger manually (`Alt+Shift+F`) or enable `editor.formatOnSave`.
-3. **`SpanCoder.Extensions.HtmlPreview` (`html-preview`)**: Registers the `html-preview.show` command (`Ctrl+Shift+H` / `View -> Show HTML Preview`), `html-preview-panel` workspace pane, and toolbar button to live-render the active HTML buffer as you type.
+3. **`SpanCoder.Extensions.HtmlPreview` (`html-preview`)**: Registers the `html-preview.show` command (`Ctrl+Shift+V` / `View -> Show HTML Preview`), `html-preview-panel` workspace pane, and toolbar button to live-render the active HTML buffer as you type.
 
 ### Credits
 

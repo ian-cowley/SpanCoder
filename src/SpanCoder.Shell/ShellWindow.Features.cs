@@ -185,18 +185,21 @@ namespace SpanCoder.Shell
         {
             window.StepOut();
         }
+        [Command("Collab.Host", "Host Collaboration Session", "Collab", "")]
         [MenuItem("Collab.Host", "Collab/Host Collaboration Session", 10)]
         public static void HostCollabCommand(ShellWindow window)
         {
             SpanCoderDiagnostics.FireAndForget(window.HostCollabSessionAsync(), nameof(HostCollabCommand));
         }
 
+        [Command("Collab.Join", "Join Collaboration Session", "Collab", "")]
         [MenuItem("Collab.Join", "Collab/Join Collaboration Session", 20)]
         public static void JoinCollabCommand(ShellWindow window)
         {
             SpanCoderDiagnostics.FireAndForget(window.JoinCollabSessionAsync(), nameof(JoinCollabCommand));
         }
 
+        [Command("Collab.Disconnect", "Disconnect Collaboration Session", "Collab", "")]
         [MenuItem("Collab.Disconnect", "Collab/Disconnect Session", 30)]
         public static void DisconnectCollabCommand(ShellWindow window)
         {
@@ -974,8 +977,12 @@ namespace SpanCoder.Shell
                 using var checkProc = System.Diagnostics.Process.Start(wslCheckInfo);
                 if (checkProc != null)
                 {
+                    if (!checkProc.WaitForExit(5000))
+                    {
+                        try { checkProc.Kill(); } catch { }
+                        return false;
+                    }
                     string output = checkProc.StandardOutput.ReadToEnd();
-                    checkProc.WaitForExit();
                     return checkProc.ExitCode == 0 && output.Contains("ollama");
                 }
             }
@@ -1375,7 +1382,7 @@ namespace SpanCoder.Shell
                         Dispatcher.UIThread.Post(() =>
                         {
                             _outputControl?.AppendText("Build", "Hot Reload applied: compilation successful.\n");
-                            _statusBar.Text = "âš¡ Hot Reload applied: 4 methods updated.";
+                            _statusBar.Text = "Hot Reload applied: 4 methods updated.";
                             RunLiveUnitTests();
                         });
                     }

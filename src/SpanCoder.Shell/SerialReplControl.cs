@@ -13,7 +13,7 @@ using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
-    public class SerialReplControl : Grid
+    public class SerialReplControl : Grid, IDisposable
     {
         private readonly ComboBox _portComboBox;
         private readonly ComboBox _baudComboBox;
@@ -25,7 +25,9 @@ namespace SpanCoder.Shell
 
         private SerialPort? _serialPort;
         private bool _isConnected;
+        private bool _isDisposed;
         private CancellationTokenSource? _readCts;
+        private CancellationTokenSource? _probeCts;
 
         public SerialReplControl()
         {
@@ -243,7 +245,11 @@ namespace SpanCoder.Shell
             if (selectedPort == "< Try to detect port automatically >")
             {
                 AppendStatusText("Auto-detecting MicroPython board...\n");
-                string? detected = await AutoDetectPortAsync(baudRate);
+                _probeCts?.Cancel();
+                _probeCts?.Dispose();
+                _probeCts = new CancellationTokenSource();
+                string? detected = await AutoDetectPortAsync(baudRate, _probeCts.Token);
+                if (_isDisposed) return;
                 if (detected == null)
                 {
                     AppendStatusText("Couldn't find the device automatically.\nCheck the connection (making sure the device is not in bootloader mode) or choose a specific port.\n\n");
@@ -275,6 +281,8 @@ namespace SpanCoder.Shell
                 _stopBtn.IsEnabled = true;
                 _rebootBtn.IsEnabled = true;
 
+                _readCts?.Cancel();
+                _readCts?.Dispose();
                 _readCts = new CancellationTokenSource();
                 _ = Task.Run(() => ReadSerialLoop(_readCts.Token));
 
@@ -285,6 +293,15 @@ namespace SpanCoder.Shell
             }
             catch (Exception ex)
             {
+                try
+                {
+                    _serialPort?.Dispose();
+                }
+                catch
+                {
+                    // Ignore dispose errors after failed open
+                }
+                _serialPort = null;
                 AppendStatusText($"Failed to open port {selectedPort}: {ex.Message}\n\n");
                 _connectBtn.IsEnabled = true;
                 _portComboBox.IsEnabled = true;
@@ -297,21 +314,35 @@ namespace SpanCoder.Shell
         private void Disconnect()
         {
             _isConnected = false;
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            _probeCts = null;
             _readCts?.Cancel();
-            
-            try
+            _readCts?.Dispose();
+            _readCts = null;
+
+            if (_serialPort != null)
             {
-                if (_serialPort != null && _serialPort.IsOpen)
+                try
                 {
-                    _serialPort.Close();
+                    if (_serialPort.IsOpen)
+                    {
+                        _serialPort.Close();
+                    }
+                }
+                catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException)
+                {
+                    SpanCoderDiagnostics.LogDebug($"[SerialRepl] Port close during disconnect: {ex.Message}");
+                }
+                finally
+                {
+                    _serialPort.Dispose();
+                    _serialPort = null;
                 }
             }
-            catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException)
-            {
-                SpanCoderDiagnostics.LogDebug($"[SerialRepl] Port close during disconnect: {ex.Message}");
-            }
 
-            _serialPort = null;
+            if (_isDisposed) return;
+
             _connectBtn.Content = "Connect";
             _connectBtn.Background = new SolidColorBrush(Color.Parse("#3E3E42"));
             _stopBtn.IsEnabled = false;
@@ -323,18 +354,48 @@ namespace SpanCoder.Shell
             AppendStatusText("\nDisconnected from port.\n\n");
         }
 
-        private async Task<string?> AutoDetectPortAsync(int baudRate)
+        protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
         {
-            string[] ports = SerialPort.GetPortNames();
-            foreach (var port in ports)
+            base.OnDetachedFromVisualTree(e);
+            Dispose();
+        }
+
+        public void Dispose()
+        {
+            if (_isDisposed) return;
+            _isDisposed = true;
+            Disconnect();
+        }
+
+        private Task<string?> AutoDetectPortAsync(int baudRate, CancellationToken token)
+        {
+            return Task.Run(async () =>
             {
-                AppendStatusText($"Probing {port}...\n");
-                using (var probePort = new SerialPort(port, baudRate))
+                string[] ports;
+                try
                 {
-                    probePort.ReadTimeout = 300;
-                    probePort.WriteTimeout = 300;
-                    probePort.DtrEnable = true;
-                    probePort.RtsEnable = true;
+                    ports = SerialPort.GetPortNames();
+                }
+                catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or PlatformNotSupportedException)
+                {
+                    SpanCoderDiagnostics.LogWarning($"[SerialRepl] Failed enumerating serial ports during auto-detect: {ex.Message}");
+                    return null;
+                }
+
+                foreach (var port in ports)
+                {
+                    if (token.IsCancellationRequested) return null;
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!_isDisposed) AppendStatusText($"Probing {port}...\n");
+                    });
+                    using var probePort = new SerialPort(port, baudRate)
+                    {
+                        ReadTimeout = 300,
+                        WriteTimeout = 300,
+                        DtrEnable = true,
+                        RtsEnable = true
+                    };
 
                     try
                     {
@@ -344,28 +405,36 @@ namespace SpanCoder.Shell
 
                         // Send Stop (Ctrl+C) followed by Newline to enter REPL mode
                         probePort.Write(new byte[] { 3 }, 0, 1);
-                        await Task.Delay(100);
+                        await Task.Delay(100, token);
                         probePort.Write("\r\n");
 
                         var startTime = DateTime.UtcNow;
                         var sb = new StringBuilder();
                         while ((DateTime.UtcNow - startTime).TotalMilliseconds < 800)
                         {
+                            token.ThrowIfCancellationRequested();
                             if (probePort.BytesToRead > 0)
                             {
                                 string chunk = probePort.ReadExisting();
                                 sb.Append(chunk);
                                 string currentText = sb.ToString();
-                                if (currentText.Contains(">>>") || 
-                                    currentText.Contains("MicroPython", StringComparison.OrdinalIgnoreCase) || 
+                                if (currentText.Contains(">>>") ||
+                                    currentText.Contains("MicroPython", StringComparison.OrdinalIgnoreCase) ||
                                     currentText.Contains("CircuitPython", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    AppendStatusText($"Found MicroPython board on {port}!\n");
+                                    Dispatcher.UIThread.Post(() =>
+                                    {
+                                        if (!_isDisposed) AppendStatusText($"Found MicroPython board on {port}!\n");
+                                    });
                                     return port;
                                 }
                             }
-                            await Task.Delay(50);
+                            await Task.Delay(50, token);
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return null;
                     }
                     catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException or TimeoutException)
                     {
@@ -375,7 +444,7 @@ namespace SpanCoder.Shell
                     {
                         try
                         {
-                            probePort.Close();
+                            if (probePort.IsOpen) probePort.Close();
                         }
                         catch (Exception ex) when (ex is System.IO.IOException or InvalidOperationException or ObjectDisposedException)
                         {
@@ -383,8 +452,8 @@ namespace SpanCoder.Shell
                         }
                     }
                 }
-            }
-            return null;
+                return null;
+            }, token);
         }
 
         private async Task ReadSerialLoop(CancellationToken token)
@@ -400,9 +469,17 @@ namespace SpanCoder.Shell
                         if (count > 0)
                         {
                             string text = Encoding.UTF8.GetString(buffer, 0, count);
-                            Dispatcher.UIThread.Post(() => AppendDeviceText(text));
+                            Dispatcher.UIThread.Post(() =>
+                            {
+                                if (!_isDisposed) AppendDeviceText(text);
+                            });
                         }
                     }
+                    await Task.Delay(20, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
                 }
                 catch (TimeoutException)
                 {
@@ -412,12 +489,12 @@ namespace SpanCoder.Shell
                 {
                     Dispatcher.UIThread.Post(() =>
                     {
+                        if (_isDisposed) return;
                         AppendStatusText($"\nError reading serial port: {ex.Message}\n");
                         Disconnect();
                     });
                     break;
                 }
-                await Task.Delay(20, token);
             }
         }
 

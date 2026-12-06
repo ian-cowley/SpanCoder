@@ -62,11 +62,14 @@ namespace SpanCoder.Shell
         internal int EditorPanesCount => _editorPanes.Count;
         internal CommandPalette CommandPalette => _commandPalette;
         internal Border GitBranchStatusBlock => _gitBranchStatusBlock;
+        internal Button? BtnGitRefresh;
         internal Button? BtnGitPull;
         internal Button? BtnGitStageAll;
         internal Button? BtnGitUnstageAll;
 
         private TextBlock _statusBar = null!;
+        internal TextBlock _encodingStatusText = null!;
+        internal TextBlock _languageStatusText = null!;
         private StackPanel _statusBarExtensionPanel = null!;
         private Border _gitBranchStatusBlock = null!;
         private TextBlock _gitBranchStatusText = null!;
@@ -116,6 +119,11 @@ namespace SpanCoder.Shell
         private readonly Dictionary<string, string> _commandToExtensionMap = new();
         private readonly List<CommandDescriptor> _extensionCommands = new();
         private readonly Dictionary<string, Border> _extensionStatusBarItems = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _statusBarItemsWithPointerHandlers = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<MenuItem> _pluginMenuItemsWithClickHandler = new();
+        private Action? _keybindingsChangedHandler;
+        private Action<string>? _settingChangedHandler;
+        private volatile bool _isWindowClosed;
         private CommandPalette _commandPalette = null!;
         
         private SidebarFileTree _fileTree = null!;
@@ -146,8 +154,8 @@ namespace SpanCoder.Shell
         public ShellWindow()
         {
             Title = "SpanCoder IDE";
-            Width = 900;
-            Height = 600;
+            Width = 1280;
+            Height = 800;
             Background = Brushes.Black;
 
             // Set App Icon dynamically
@@ -394,7 +402,18 @@ namespace SpanCoder.Shell
 
         protected override void OnClosed(EventArgs e)
         {
+            _isWindowClosed = true;
             base.OnClosed(e);
+            if (_keybindingsChangedHandler != null)
+            {
+                KeybindingsManager.KeybindingsChanged -= _keybindingsChangedHandler;
+                _keybindingsChangedHandler = null;
+            }
+            if (_settingChangedHandler != null)
+            {
+                SettingsManager.SettingChanged -= _settingChangedHandler;
+                _settingChangedHandler = null;
+            }
             _gitTimer?.Stop();
             _ghostTextTimer?.Stop();
             _terminalPty?.Dispose();
@@ -505,127 +524,6 @@ namespace SpanCoder.Shell
                 catch (Exception ex)
                 {
                     SpanCoderDiagnostics.LogError($"[Shell] Error disposing engine connection: {ex.Message}");
-                }
-            }
-
-            // 4. Force check for lingering processes spawned by this app or named SpanCoder.Engine / SpanCoder.App
-            var processesToClean = new List<System.Diagnostics.Process>();
-            try
-            {
-                var allProcesses = System.Diagnostics.Process.GetProcesses();
-                foreach (var p in allProcesses)
-                {
-                    try
-                    {
-                        string name = p.ProcessName;
-                        if (name.Equals("SpanCoder.Engine", StringComparison.OrdinalIgnoreCase) ||
-                            name.Equals("SpanCoder.App", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (p.Id != System.Diagnostics.Process.GetCurrentProcess().Id)
-                            {
-                                processesToClean.Add(p);
-                            }
-                        }
-                    }
-                    catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
-                    {
-                        SpanCoderDiagnostics.LogDebug($"[Shell] Skipping inaccessible process during cleanup scan: {ex.Message}");
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                SpanCoderDiagnostics.LogError($"[Shell] Error listing processes: {ex.Message}");
-            }
-
-            if (processesToClean.Count > 0)
-            {
-                SpanCoderDiagnostics.LogInformation($"[Shell] Found {processesToClean.Count} lingering processes. Waiting for exit...");
-                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-                
-                while (stopwatch.ElapsedMilliseconds < 1500 && processesToClean.Any(p => !p.HasExited))
-                {
-                    System.Threading.Thread.Sleep(100);
-                }
-
-                var lingering = processesToClean.Where(p => !p.HasExited).ToList();
-                if (lingering.Count > 0)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[Shell] {lingering.Count} processes did not exit. Attempting to kill...");
-                    foreach (var p in lingering)
-                    {
-                        try
-                        {
-                            p.Kill();
-                        }
-                        catch (Exception killEx)
-                        {
-                            SpanCoderDiagnostics.LogError($"[Shell] Failed to kill PID {p.Id}: {killEx.Message}");
-                        }
-                    }
-
-                    System.Threading.Thread.Sleep(200);
-                    var stillLingering = lingering.Where(p => !p.HasExited).ToList();
-                    if (stillLingering.Count > 0)
-                    {
-                        e.Cancel = true;
-
-                        Window warningWindow = null!;
-
-                        var okButton = new Button
-                        {
-                            Content = "OK",
-                            HorizontalAlignment = HorizontalAlignment.Right,
-                            Width = 80
-                        };
-                        okButton.Click += (sender, args) => 
-                        {
-                            warningWindow?.Close();
-                        };
-
-                        var stackPanel = new StackPanel
-                        {
-                            Spacing = 15,
-                            Margin = new Thickness(20)
-                        };
-                        stackPanel.Children.Add(new TextBlock
-                        {
-                            Text = "Warning: Lingering Background Processes Detected",
-                            FontWeight = FontWeight.Bold,
-                            Foreground = Brushes.Red,
-                            FontSize = 14
-                        });
-                        stackPanel.Children.Add(new TextBlock
-                        {
-                            Text = $"The following processes failed to terminate cleanly:\n" +
-                                   string.Join(", ", stillLingering.Select(p => $"PID {p.Id} ({p.ProcessName})")) +
-                                   "\n\nYou may need to terminate them manually via Task Manager.",
-                            Foreground = Brushes.LightGray,
-                            TextWrapping = TextWrapping.Wrap,
-                            FontSize = 12
-                        });
-                        stackPanel.Children.Add(okButton);
-
-                        warningWindow = new Window
-                        {
-                            Title = "Lingering Processes Warning",
-                            Width = 450,
-                            Height = 200,
-                            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                            CanResize = false,
-                            Background = new SolidColorBrush(Color.Parse("#1E1E1E")),
-                            Content = stackPanel
-                        };
-                        
-                        _ = warningWindow.ShowDialog(this).ContinueWith(t => 
-                        {
-                            Dispatcher.UIThread.Post(() => 
-                            {
-                                _bypassClosingCheck = true;
-                                Close();
-                            });
-                        });
-                    }
                 }
             }
         }

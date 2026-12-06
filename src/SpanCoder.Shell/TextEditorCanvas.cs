@@ -21,6 +21,9 @@ namespace SpanCoder.Shell
 
     public partial class TextEditorCanvas : Control
     {
+        protected override Avalonia.Automation.Peers.AutomationPeer OnCreateAutomationPeer() =>
+            new Avalonia.Automation.Peers.ControlAutomationPeer(this);
+
         // Vim Emulation State
         private bool _vimEnabled = false;
         private VimMode _vimMode = VimMode.Insert;
@@ -194,10 +197,18 @@ namespace SpanCoder.Shell
         private readonly List<(int Start, int End)> _searchMatches = new();
         private int _activeSearchMatchIndex = -1;
         private string _searchQuery = "";
+        private bool _searchMatchCase;
+        private bool _searchWholeWord;
+        private bool _searchUseRegex;
+        private string? _searchError;
 
         public IReadOnlyList<(int Start, int End)> SearchMatches => _searchMatches;
         public int ActiveSearchMatchIndex => _activeSearchMatchIndex;
         public string SearchQuery => _searchQuery;
+        public bool SearchMatchCase => _searchMatchCase;
+        public bool SearchWholeWord => _searchWholeWord;
+        public bool SearchUseRegex => _searchUseRegex;
+        public string? SearchError => _searchError;
         private bool _isDragging;
         private bool _isBlockDragging;
         private int _blockDragStartLine;
@@ -410,7 +421,10 @@ namespace SpanCoder.Shell
 
         private void LoadSettings()
         {
-            _fontSize = SettingsManager.Get<double>("editor.fontSize", 14.0);
+            double prevLineHeight = LineHeight;
+            string prevFamily = _typeface.FontFamily.Name;
+
+            _fontSize = Math.Clamp(SettingsManager.Get<double>("editor.fontSize", 14.0), 8.0, 72.0);
             string fontFamily = SettingsManager.Get("editor.fontFamily");
             if (string.IsNullOrEmpty(fontFamily)) fontFamily = "Consolas";
             _typeface = new Typeface(fontFamily);
@@ -435,7 +449,23 @@ namespace SpanCoder.Shell
                 VimModeChanged?.Invoke();
             }
 
+            if (Math.Abs(prevLineHeight - LineHeight) > 0.001 || !string.Equals(prevFamily, fontFamily, StringComparison.OrdinalIgnoreCase))
+            {
+                LayoutChanged?.Invoke();
+            }
+
             InvalidateVisual();
+        }
+
+        public void ZoomIn() => SetZoomFontSize(_fontSize + 2.0);
+        public void ZoomOut() => SetZoomFontSize(_fontSize - 2.0);
+        public void ResetZoom() => SetZoomFontSize(14.0);
+
+        private void SetZoomFontSize(double newSize)
+        {
+            double clamped = Math.Clamp(newSize, 8.0, 72.0);
+            SettingsManager.Set("editor.fontSize", clamped.ToString(CultureInfo.InvariantCulture));
+            LoadSettings();
         }
 
         public void SetVimMode(VimMode mode)
@@ -649,6 +679,10 @@ namespace SpanCoder.Shell
                 }
             }
             MoveCaretToOffset(caretOffset);
+            if (!string.IsNullOrEmpty(_searchQuery))
+            {
+                RefreshSearchMatches();
+            }
             InvalidateVisual();
         }
 
@@ -848,6 +882,15 @@ namespace SpanCoder.Shell
             _selectionStartOffset = -1;
             _selectionEndOffset = -1;
             InvalidateVisual();
+        }
+
+        public void ClearExtraCarets()
+        {
+            if (_extraCarets.Count > 0)
+            {
+                _extraCarets.Clear();
+                InvalidateVisual();
+            }
         }
     }
 }

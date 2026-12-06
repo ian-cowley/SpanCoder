@@ -21,11 +21,11 @@ See also:
 
 ## 1. Core Editor, Split Panes, and Folding
 
-- **Piece-Table Buffer**: Edits append into pooled buffers (`PieceTable`) while `LineIndex` updates line offsets with SIMD `Vector<long>` shifts so large files remain responsive.
-- **Stationary Line-Number Gutter & Unsaved Indicators**: Line numbers and Git diff indicators stay pinned while code scrolls underneath; modified tabs display an `*` indicator and prompt via `SaveChangesDialog` on close.
-- **Multi-Pane Splits**: Divide the active workspace horizontally (`Ctrl+E, H`) or vertically (`Ctrl+E, V`), or remove splits (`Ctrl+E, U`). Shared documents synchronize across open panes and highlight the focused pane (`#007ACC` border).
+- **Piece-Table Buffer & Undo/Redo**: Edits append into pooled buffers (`PieceTable`) while `LineIndex` updates line offsets with SIMD `Vector<long>` shifts so large files remain responsive, backed by per-document Undo/Redo history (`Ctrl+Z` / `Ctrl+Y`) and editor zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl+Wheel`).
+- **Stationary Line-Number Gutter & Unsaved Indicators**: Line numbers and Git diff indicators stay pinned while code scrolls underneath; modified tabs display an `*` indicator (mirrored across split panes) and prompt via `SaveChangesDialog` on close.
+- **Multi-Pane Splits**: Divide the active workspace horizontally (`Ctrl+E, H`) or vertically (`Ctrl+E, V`), drag the split handle at the top of the editor pane, or remove splits (`Ctrl+E, U`). Shared documents synchronize across open panes and highlight the focused pane (`#007ACC` border).
 - **Structural Code Folding**: Automatically detects brace (`{` / `}`) and `#region` / `#endregion` blocks as well as LSP `textDocument/foldingRange` spans, updating gutter toggle arrows (`▾` / `▸`) and skipping folded lines during caret movement.
-- **Zen / Focus Mode**: Press `Ctrl+K, Z` to collapse sidebars, status bar, and chrome for full-canvas editing.
+- **Zen / Focus Mode**: Press `Ctrl+K, Z` to collapse sidebars, status bar, and chrome for full-canvas editing, restoring your exact prior panel layout on exit.
 
 ---
 
@@ -42,6 +42,7 @@ Built-in `[Command]` defaults verified in `SpanCoder.Shell`:
 | `File.OpenSolution` | Open `.sln` / `.slnx` Solution | `Ctrl+Shift+L` |
 | `File.Settings` | Open Settings / Options | `Ctrl+,` |
 | `File.Exit` | Exit IDE | `Alt+F4` |
+| `Edit.Undo` / `Redo` | Per-document Undo / Redo | `Ctrl+Z` / `Ctrl+Y` |
 | `Edit.Cut` / `Copy` / `Paste` | Clipboard operations | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` |
 | `Edit.Find` / `Replace` | Quick Find / Quick Replace | `Ctrl+F` / `Ctrl+H` |
 | `Edit.FindInFiles` / `ReplaceInFiles` | Find / Replace in Files | `Ctrl+Shift+F` / `Ctrl+Shift+H` |
@@ -57,6 +58,7 @@ Built-in `[Command]` defaults verified in `SpanCoder.Shell`:
 | `Build.HotReload` | Hot Reload | `F4` |
 | `Build.DeployToHardware` | Deploy to Hardware | `F6` |
 | `Tools.HardwareConfig` | Hardware Debug Configuration | `Ctrl+Shift+D` |
+| `Collab.Host` / `Join` / `Disconnect` | Host, join, or leave CRDT session | Menu (`Collab`) |
 
 Custom keybindings persist in `%APPDATA%/SpanCoder/keybindings.json` (or the file path set in `SPANCODER_KEYBINDINGS_PATH`) via `SettingsWindow`.
 
@@ -68,7 +70,7 @@ Press `Ctrl+Shift+P` to open `CommandPalette` at the top center of the shell:
 
 - **Tabs**: Switch across `All`, `Files`, `Actions`, `Symbols` (`@` prefix), and `Find`.
 - **Workspace Indexing**: Indexes workspace paths in the background for fast prefix and substring filtering.
-- **Project-Wide Find & Replace**: Use `Ctrl+Shift+F` (`FindReplaceFilesWindow`) to inspect grouped match results in `FindResultsPanel`, or `Ctrl+Shift+H` to apply batch replacements across files.
+- **Project-Wide & In-File Find/Replace**: Use `Ctrl+F` / `Ctrl+H` for the in-editor `FindReplaceOverlay` (with **Match Case `Aa`**, **Whole Word `ab`**, and **Regex `.*`** toggles), `Ctrl+Shift+F` (`FindReplaceFilesWindow`) to inspect grouped match results in `FindResultsPanel`, or `Ctrl+Shift+H` to apply non-blocking batch replacements across workspace files.
 
 ---
 
@@ -130,8 +132,8 @@ Open Settings with `Ctrl+,` (stored at `%APPDATA%/SpanCoder/settings.json` or `S
 | `editor.tabSize` | `integer` | `4` | Tab display and indentation width |
 | `editor.vimEnabled` | `boolean` | `false` | Enables Normal/Insert modal Vim navigation (`h/j/k/l`, `w/b`, `x`, `dd`, `o`) |
 | `editor.formatOnSave` | `boolean` | `false` | Runs active formatter extension on `Ctrl+S` |
-| `workbench.theme` | `string` | `Dark` | Workbench color theme (`Dark` / `Light`) |
-| `workbench.statusBarVisible` | `boolean` | `true` | Shows or hides the bottom status bar |
+| `workbench.theme` | `string` | `Dark` | Workbench color theme (`Dark` / `Light`, applied live) |
+| `workbench.statusBarVisible` | `boolean` | `true` | Shows or hides the bottom status bar (applied live; displays Git branch, file path/caret, `UTF-8`, and language mode) |
 | `liveUnitTesting.enabled` | `boolean` | `true` | Toggles live test and coverage updates (`CoberturaParser`) |
 | `ai.provider` | `string` | `OpenAI` | Active chat provider (`OpenAI`, `Gemini`, `Ollama`) |
 | `ai.openai.apikey` / `model` | `string` | `""` / `gpt-4o` | OpenAI credentials and model |

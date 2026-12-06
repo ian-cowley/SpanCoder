@@ -4,18 +4,31 @@ using System.IO;
 using System.Linq;
 using System.Buffers;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using SpanCoder.Contracts;
 using OpenDocument = SpanCoder.Shell.ShellWindow.OpenDocument;
 
 namespace SpanCoder.Shell
 {
+    internal sealed class AccessibleBorder : Border
+    {
+        protected override Avalonia.Automation.Peers.AutomationPeer OnCreateAutomationPeer() =>
+            new Avalonia.Automation.Peers.ControlAutomationPeer(this);
+    }
+
     public class EditorPane : Grid
     {
         private readonly ShellWindow _window;
+        private IDocumentView? _cachedMaxLineDoc;
+        private int _cachedMaxLineDocLen = -1;
+        private int _cachedMaxLineDocLines = -1;
+        private int _cachedMaxLineLen = 80;
         public TextEditorCanvas Canvas { get; }
         public ScrollBar VScroll { get; }
         public ScrollBar HScroll { get; }
@@ -91,6 +104,8 @@ namespace SpanCoder.Shell
             EditorGrid.RowDefinitions.Add(new RowDefinition(GridLength.Auto)); // Scrollbar H
 
             Canvas = new TextEditorCanvas();
+            AutomationProperties.SetAutomationId(Canvas, "Editor.Canvas");
+            AutomationProperties.SetName(Canvas, "Editor Canvas");
             Canvas.IsGutterVisible = !_window._zenMode;
             Canvas.LayoutChanged += UpdateScrollbars;
             EditorGrid.Children.Add(Canvas);
@@ -101,7 +116,7 @@ namespace SpanCoder.Shell
             VScrollContainer.RowDefinitions.Add(new RowDefinition(GridLength.Auto)); // Row 0: Split handle
             VScrollContainer.RowDefinitions.Add(new RowDefinition(GridLength.Star)); // Row 1: VScroll
 
-            SplitHandle = new Border
+            SplitHandle = new AccessibleBorder
             {
                 Height = 8,
                 Background = new SolidColorBrush(Color.Parse("#3E3E40")),
@@ -111,6 +126,8 @@ namespace SpanCoder.Shell
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             ToolTip.SetTip(SplitHandle, "Drag down to split editor horizontally");
+            AutomationProperties.SetAutomationId(SplitHandle, "Editor.SplitHandle");
+            AutomationProperties.SetName(SplitHandle, "Split Editor Horizontally");
 
             // Micro-interactions for hover effect
             SplitHandle.PointerEntered += (s, e) => SplitHandle.Background = new SolidColorBrush(Color.Parse("#505052"));
@@ -325,9 +342,9 @@ namespace SpanCoder.Shell
             Children.Add(Border);
             Grid.SetRow(Border, 1);
 
-            // Wire PointerPressed on Canvas and Tab Area to set active focus
-            Canvas.PointerPressed += (s, e) => _window.SetActivePane(this);
-            tabGrid.PointerPressed += (s, e) => _window.SetActivePane(this);
+            // Wire PointerPressed on Canvas and Tab Area to set active focus (handledEventsToo so Canvas/tab e.Handled doesn't swallow pane activation)
+            Canvas.AddHandler(InputElement.PointerPressedEvent, (s, e) => _window.SetActivePane(this), RoutingStrategies.Bubble, handledEventsToo: true);
+            tabGrid.AddHandler(InputElement.PointerPressedEvent, (s, e) => _window.SetActivePane(this), RoutingStrategies.Bubble, handledEventsToo: true);
 
             // Wire scroll events
             Canvas.ScrollRequested += (dx, dy) =>
@@ -424,13 +441,45 @@ namespace SpanCoder.Shell
             }
 
             double viewportWidth = Canvas.Bounds.Width;
-            int maxLineLen = 80;
-            int checkLines = Math.Min(100, lineCount);
-            for (int i = 0; i < checkLines; i++)
+            int docLineCount = Canvas.Document.GetLineCount();
+            if (_cachedMaxLineDoc != Canvas.Document || _cachedMaxLineDocLen != Canvas.Document.Length || _cachedMaxLineDocLines != docLineCount)
             {
-                var line = Canvas.Document.GetLine(i, out _, out var rented);
-                if (line.Length > maxLineLen) maxLineLen = line.Length;
-                if (rented != null) ArrayPool<char>.Shared.Return(rented);
+                int scanLimit = Math.Min(5000, docLineCount);
+                int computedMax = 80;
+                for (int i = 0; i < scanLimit; i++)
+                {
+                    long start = Canvas.Document.GetLineStart(i);
+                    long end = (i + 1 < docLineCount) ? Canvas.Document.GetLineStart(i + 1) : Canvas.Document.Length;
+                    int len = (int)(end - start);
+                    if (len > computedMax) computedMax = len;
+                }
+                _cachedMaxLineDoc = Canvas.Document;
+                _cachedMaxLineDocLen = Canvas.Document.Length;
+                _cachedMaxLineDocLines = docLineCount;
+                _cachedMaxLineLen = computedMax;
+            }
+
+            int maxLineLen = _cachedMaxLineLen;
+            if (docLineCount > 5000 && Canvas.LineHeight > 0 && viewportHeight > 0)
+            {
+                int startVis = Math.Max(0, (int)(Canvas.ScrollY / Canvas.LineHeight));
+                int endVis = Math.Min(lineCount - 1, (int)((Canvas.ScrollY + viewportHeight) / Canvas.LineHeight) + 1);
+                var visibleLines = Canvas.VisibleLines;
+                for (int v = startVis; v <= endVis; v++)
+                {
+                    int docLine = visibleLines.Count > 0 && v < visibleLines.Count ? visibleLines[v] : v;
+                    if (docLine >= 0 && docLine < docLineCount)
+                    {
+                        long start = Canvas.Document.GetLineStart(docLine);
+                        long end = (docLine + 1 < docLineCount) ? Canvas.Document.GetLineStart(docLine + 1) : Canvas.Document.Length;
+                        int len = (int)(end - start);
+                        if (len > maxLineLen)
+                        {
+                            maxLineLen = len;
+                            _cachedMaxLineLen = len;
+                        }
+                    }
+                }
             }
 
             double maxLineWidth = Canvas.GetGutterWidth() + (maxLineLen + 10) * Canvas.CharWidth;

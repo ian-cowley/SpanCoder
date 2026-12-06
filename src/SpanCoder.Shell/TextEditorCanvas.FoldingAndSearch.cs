@@ -2,35 +2,63 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using SpanCoder.Contracts;
 
 namespace SpanCoder.Shell
 {
     public partial class TextEditorCanvas
     {
+        public event Action? SearchMatchesUpdated;
+
         public void UpdateSearchQuery(string query)
         {
-            if (_searchQuery != query)
+            string normalized = query ?? "";
+            if (_searchQuery != normalized)
             {
-                _searchQuery = query ?? "";
+                _searchQuery = normalized;
                 RefreshSearchMatches();
             }
+        }
+
+        public void SetSearchOptions(bool matchCase, bool wholeWord, bool useRegex)
+        {
+            if (_searchMatchCase != matchCase || _searchWholeWord != wholeWord || _searchUseRegex != useRegex)
+            {
+                _searchMatchCase = matchCase;
+                _searchWholeWord = wholeWord;
+                _searchUseRegex = useRegex;
+                RefreshSearchMatches();
+            }
+        }
+
+        public void Search(string query, bool matchCase = false, bool wholeWord = false, bool useRegex = false)
+        {
+            _searchQuery = query ?? "";
+            _searchMatchCase = matchCase;
+            _searchWholeWord = wholeWord;
+            _searchUseRegex = useRegex;
+            RefreshSearchMatches();
         }
 
         public void ClearSearchMatches()
         {
             _searchQuery = "";
+            _searchError = null;
             _searchMatches.Clear();
             _activeSearchMatchIndex = -1;
+            SearchMatchesUpdated?.Invoke();
             InvalidateVisual();
         }
 
         public void RefreshSearchMatches()
         {
             _searchMatches.Clear();
+            _searchError = null;
             if (string.IsNullOrEmpty(_searchQuery) || Document == null)
             {
                 _activeSearchMatchIndex = -1;
+                SearchMatchesUpdated?.Invoke();
                 InvalidateVisual();
                 return;
             }
@@ -38,16 +66,48 @@ namespace SpanCoder.Shell
             try
             {
                 string docText = Document.GetTextRange(0, Document.Length);
-                int idx = 0;
-                while (true)
+                if (!_searchWholeWord && !_searchUseRegex)
                 {
-                    idx = docText.IndexOf(_searchQuery, idx, StringComparison.OrdinalIgnoreCase);
-                    if (idx < 0) break;
-                    _searchMatches.Add((idx, idx + _searchQuery.Length));
-                    idx += _searchQuery.Length;
+                    var comparison = _searchMatchCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                    int idx = 0;
+                    while (true)
+                    {
+                        idx = docText.IndexOf(_searchQuery, idx, comparison);
+                        if (idx < 0) break;
+                        _searchMatches.Add((idx, idx + _searchQuery.Length));
+                        idx += _searchQuery.Length;
+                    }
+                }
+                else
+                {
+                    string basePattern = _searchUseRegex ? _searchQuery : Regex.Escape(_searchQuery);
+                    string pattern = _searchWholeWord ? $@"\b(?:{basePattern})\b" : basePattern;
+                    var options = RegexOptions.Multiline;
+                    if (!_searchMatchCase) options |= RegexOptions.IgnoreCase;
+                    var regex = new Regex(pattern, options);
+                    foreach (Match m in regex.Matches(docText))
+                    {
+                        if (m.Length > 0)
+                        {
+                            _searchMatches.Add((m.Index, m.Index + m.Length));
+                        }
+                        else if (m.Index >= docText.Length)
+                        {
+                            break;
+                        }
+                    }
                 }
             }
-            catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException)
+            catch (ArgumentException ex)
+            {
+                _searchError = "Invalid regex";
+                _activeSearchMatchIndex = -1;
+                SpanCoderDiagnostics.LogWarning($"[TextEditorCanvas] Invalid search regex '{_searchQuery}': {ex.Message}");
+                SearchMatchesUpdated?.Invoke();
+                InvalidateVisual();
+                return;
+            }
+            catch (OutOfMemoryException ex)
             {
                 SpanCoderDiagnostics.LogWarning($"[TextEditorCanvas] Search match refresh failed: {ex.Message}");
             }
@@ -63,6 +123,7 @@ namespace SpanCoder.Shell
             {
                 _activeSearchMatchIndex = -1;
             }
+            SearchMatchesUpdated?.Invoke();
             InvalidateVisual();
         }
 
@@ -71,6 +132,7 @@ namespace SpanCoder.Shell
             if (_searchMatches.Count == 0) return;
             _activeSearchMatchIndex = (_activeSearchMatchIndex + 1) % _searchMatches.Count;
             FocusActiveMatch();
+            SearchMatchesUpdated?.Invoke();
         }
 
         public void FindPrevMatch()
@@ -78,6 +140,7 @@ namespace SpanCoder.Shell
             if (_searchMatches.Count == 0) return;
             _activeSearchMatchIndex = (_activeSearchMatchIndex - 1 + _searchMatches.Count) % _searchMatches.Count;
             FocusActiveMatch();
+            SearchMatchesUpdated?.Invoke();
         }
 
         private void FocusActiveMatch()

@@ -28,6 +28,9 @@ namespace SpanCoder.Shell
         public event Action<string, Dictionary<int, GitLineChangeType>>? LineChangesUpdated;
         public event Action<string>? BranchChanged;
 
+        public bool LastCommandSucceeded { get; private set; } = true;
+        public string? LastError { get; private set; }
+
         private string? _workingDirectory;
         private string? _activeFilePath;
         private bool _isQuerying;
@@ -221,28 +224,28 @@ namespace SpanCoder.Shell
 
         public async Task StageFileAsync(string relativePath)
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync($"add \"{relativePath}\"");
+            await RunGitCommandDetailedAsync($"add \"{relativePath}\"");
         }
 
         public async Task UnstageFileAsync(string relativePath)
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync($"restore --staged \"{relativePath}\"");
+            var (_, _, ok) = await RunGitCommandDetailedAsync($"restore --staged -- \"{relativePath}\"");
+            if (!ok && !string.IsNullOrEmpty(_workingDirectory))
+            {
+                await RunGitCommandDetailedAsync($"rm --cached --ignore-unmatch -- \"{relativePath}\"");
+            }
         }
 
         public async Task CommitAsync(string message)
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
             // Escape double quotes in message
             string escapedMsg = message.Replace("\"", "\\\"");
-            await RunGitCommandAsync($"commit -m \"{escapedMsg}\"");
+            await RunGitCommandDetailedAsync($"commit -m \"{escapedMsg}\"");
         }
 
         public async Task PushAsync()
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync("push");
+            await RunGitCommandDetailedAsync("push");
         }
 
         public async Task<string> GetHeadFileContentAsync(string relativePath)
@@ -254,7 +257,18 @@ namespace SpanCoder.Shell
 
         private async Task<string> RunGitCommandAsync(string args)
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return "";
+            var (output, _, _) = await RunGitCommandDetailedAsync(args);
+            return output;
+        }
+
+        private async Task<(string Output, string Error, bool Success)> RunGitCommandDetailedAsync(string args)
+        {
+            if (string.IsNullOrEmpty(_workingDirectory))
+            {
+                LastCommandSucceeded = false;
+                LastError = "No working directory set.";
+                return ("", LastError, false);
+            }
 
             try
             {
@@ -269,34 +283,48 @@ namespace SpanCoder.Shell
 
                 process.Start();
 
-                var outputBuilder = new StringBuilder();
-                var outputTask = Task.Run(async () =>
-                {
-                    byte[] buffer = new byte[4096];
-                    while (true)
-                    {
-                        int read = await process.StandardOutput.BaseStream.ReadAsync(buffer, 0, buffer.Length);
-                        if (read <= 0) break;
-                        outputBuilder.Append(Encoding.UTF8.GetString(buffer, 0, read));
-                    }
-                });
+                var stdoutTask = process.StandardOutput.ReadToEndAsync();
+                var stderrTask = process.StandardError.ReadToEndAsync();
+                var waitTask = process.WaitForExitAsync();
+                var workTask = Task.WhenAll(stdoutTask, stderrTask, waitTask);
 
-                await Task.WhenAny(outputTask, Task.Delay(2000)); // 2-second timeout
-                
-                if (process.HasExited)
+                if (await Task.WhenAny(workTask, Task.Delay(3000)) == workTask)
                 {
-                    await outputTask;
-                    return outputBuilder.ToString();
+                    string stdout = await stdoutTask;
+                    string stderr = await stderrTask;
+                    bool ok = process.ExitCode == 0;
+                    LastCommandSucceeded = ok;
+                    if (ok)
+                    {
+                        LastError = null;
+                    }
+                    else
+                    {
+                        string msg = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : stdout.Trim();
+                        LastError = string.IsNullOrEmpty(msg) ? $"git exited with code {process.ExitCode}" : msg;
+                    }
+                    return (stdout, stderr, ok);
                 }
                 else
                 {
-                    process.Kill();
-                    return "";
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch
+                    {
+                        // Best-effort process kill on timeout
+                    }
+                    LastCommandSucceeded = false;
+                    LastError = "Git command timed out.";
+                    return ("", LastError, false);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                return "";
+                LastCommandSucceeded = false;
+                LastError = ex.Message;
+                return ("", ex.Message, false);
             }
         }
 
@@ -429,33 +457,35 @@ namespace SpanCoder.Shell
         public async Task<bool> CheckoutBranchAsync(string branchName)
         {
             if (string.IsNullOrEmpty(_workingDirectory)) return false;
-            await RunGitCommandAsync($"checkout \"{branchName}\"");
-            return true;
+            var (_, _, ok) = await RunGitCommandDetailedAsync($"checkout \"{branchName}\"");
+            return ok;
         }
 
         public async Task<bool> CreateAndCheckoutBranchAsync(string branchName)
         {
             if (string.IsNullOrEmpty(_workingDirectory)) return false;
-            await RunGitCommandAsync($"checkout -b \"{branchName}\"");
-            return true;
+            var (_, _, ok) = await RunGitCommandDetailedAsync($"checkout -b \"{branchName}\"");
+            return ok;
         }
 
         public async Task PullAsync()
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync("pull");
+            await RunGitCommandDetailedAsync("pull");
         }
 
         public async Task StageAllAsync()
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync("add .");
+            await RunGitCommandDetailedAsync("add .");
         }
 
         public async Task UnstageAllAsync()
         {
-            if (string.IsNullOrEmpty(_workingDirectory)) return;
-            await RunGitCommandAsync("restore --staged .");
+            var (_, _, ok) = await RunGitCommandDetailedAsync("restore --staged .");
+            if (!ok && !string.IsNullOrEmpty(_workingDirectory))
+            {
+                // Fallback for unborn HEAD (0 commits) where `git restore --staged` fails
+                await RunGitCommandDetailedAsync("rm --cached -r --ignore-unmatch -- .");
+            }
         }
     }
 }

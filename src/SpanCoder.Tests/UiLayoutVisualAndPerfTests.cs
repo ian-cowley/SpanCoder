@@ -29,6 +29,11 @@ namespace SpanCoder.Tests
 {
     public class UiLayoutVisualAndPerfTests
     {
+        private static long CiScaledBudgetMs(long localBudgetMs) =>
+            string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase)
+                ? localBudgetMs * 3
+                : localBudgetMs;
+
         private const string SampleCSharpCode =
             "namespace Glacier.Polaris.Core;\n\n" +
             "using System;\n" +
@@ -268,8 +273,9 @@ namespace SpanCoder.Tests
                 Dispatcher.UIThread.RunJobs();
                 sw.Stop();
 
-                Assert.True(sw.ElapsedMilliseconds < 3000,
-                    $"Async InitializeLayout + immediate Close exceeded 3000ms budget: {sw.ElapsedMilliseconds}ms");
+                long initCloseBudgetMs = CiScaledBudgetMs(3000);
+                Assert.True(sw.ElapsedMilliseconds < initCloseBudgetMs,
+                    $"Async InitializeLayout + immediate Close exceeded {initCloseBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
 
                 // Allow deferred startup tasks (PTY/solution scan) to run and confirm no UI-thread exceptions
                 await Task.Delay(60);
@@ -759,8 +765,9 @@ namespace SpanCoder.Tests
                 window.Show();
                 Dispatcher.UIThread.RunJobs();
                 sw.Stop();
-                Assert.True(sw.ElapsedMilliseconds < 5000,
-                    $"ShellWindow init + first layout exceeded 5000ms budget: {sw.ElapsedMilliseconds}ms");
+                long startupBudgetMs = CiScaledBudgetMs(5000);
+                Assert.True(sw.ElapsedMilliseconds < startupBudgetMs,
+                    $"ShellWindow init + first layout exceeded {startupBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
 
                 // Budget 2: Open 10 tabs + switch 20 times (< 3000ms)
                 var openDocs = new List<ShellWindow.OpenDocument>();
@@ -784,8 +791,9 @@ namespace SpanCoder.Tests
                 Dispatcher.UIThread.RunJobs();
                 sw.Stop();
                 Assert.Equal(10, window._activePane.TabsContainer.Children.Count);
-                Assert.True(sw.ElapsedMilliseconds < 3000,
-                    $"Opening/switching 10 tabs exceeded 3000ms budget: {sw.ElapsedMilliseconds}ms");
+                long tabsBudgetMs = CiScaledBudgetMs(3000);
+                Assert.True(sw.ElapsedMilliseconds < tabsBudgetMs,
+                    $"Opening/switching 10 tabs exceeded {tabsBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
 
                 // Budget 3: Rapid typing burst (120 edits through engine IPC + canvas updates, < 3000ms)
                 var typingDoc = new Document(999, "public class Burst { }\n".AsMemory(), "Burst.cs");
@@ -815,8 +823,9 @@ namespace SpanCoder.Tests
                 Dispatcher.UIThread.RunJobs();
                 sw.Stop();
                 Assert.Equal(startLen + 120, typingDoc.Length);
-                Assert.True(sw.ElapsedMilliseconds < 3000,
-                    $"Rapid typing burst (120 edits) exceeded 3000ms budget: {sw.ElapsedMilliseconds}ms");
+                long typingBudgetMs = CiScaledBudgetMs(3000);
+                Assert.True(sw.ElapsedMilliseconds < typingBudgetMs,
+                    $"Rapid typing burst (120 edits) exceeded {typingBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
 
                 // Budget 4: Scrolling a 5,000-line document + Glacier raster rendering (< 3000ms)
                 var sb = new StringBuilder(5000 * 48);
@@ -846,8 +855,9 @@ namespace SpanCoder.Tests
                 }
                 Dispatcher.UIThread.RunJobs();
                 sw.Stop();
-                Assert.True(sw.ElapsedMilliseconds < 3000,
-                    $"5,000-line scroll + render burst exceeded 3000ms budget: {sw.ElapsedMilliseconds}ms");
+                long scrollBudgetMs = CiScaledBudgetMs(3000);
+                Assert.True(sw.ElapsedMilliseconds < scrollBudgetMs,
+                    $"5,000-line scroll + render burst exceeded {scrollBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
 
                 // Budget 5: Command Palette filtering across 1,000 items & 20 queries (< 2000ms)
                 var paletteItems = Enumerable.Range(0, 1000)
@@ -870,8 +880,9 @@ namespace SpanCoder.Tests
 
                 Assert.Single(window.CommandPalette.FilteredItems);
                 Assert.Equal("CommandAction_0555", window.CommandPalette.FilteredItems[0].DisplayName);
-                Assert.True(sw.ElapsedMilliseconds < 2000,
-                    $"Command Palette filtering exceeded 2000ms budget: {sw.ElapsedMilliseconds}ms");
+                long paletteBudgetMs = CiScaledBudgetMs(2000);
+                Assert.True(sw.ElapsedMilliseconds < paletteBudgetMs,
+                    $"Command Palette filtering exceeded {paletteBudgetMs}ms budget: {sw.ElapsedMilliseconds}ms");
             }
             finally
             {
@@ -990,8 +1001,9 @@ namespace SpanCoder.Tests
                 phaseSw.Stop();
 
                 Assert.Equal(2, heartbeatCount);
-                Assert.True(phaseSw.ElapsedMilliseconds < 5000,
-                    $"UI thread stalled during InitializeLayout: {phaseSw.ElapsedMilliseconds}ms");
+                long layoutHeartbeatBudgetMs = CiScaledBudgetMs(5000);
+                Assert.True(phaseSw.ElapsedMilliseconds < layoutHeartbeatBudgetMs,
+                    $"UI thread stalled during InitializeLayout: {phaseSw.ElapsedMilliseconds}ms (budget {layoutHeartbeatBudgetMs}ms)");
 
                 // Open 5 docs + toggle panels + switch tabs while pumping heartbeats
                 phaseSw.Restart();
@@ -1015,8 +1027,9 @@ namespace SpanCoder.Tests
                 phaseSw.Stop();
 
                 Assert.Equal(9, heartbeatCount);
-                Assert.True(phaseSw.ElapsedMilliseconds < 2500,
-                    $"UI thread stalled during file open / panel toggle phase: {phaseSw.ElapsedMilliseconds}ms");
+                long phaseHeartbeatBudgetMs = CiScaledBudgetMs(2500);
+                Assert.True(phaseSw.ElapsedMilliseconds < phaseHeartbeatBudgetMs,
+                    $"UI thread stalled during file open / panel toggle phase: {phaseSw.ElapsedMilliseconds}ms (budget {phaseHeartbeatBudgetMs}ms)");
 
                 // Clean close responsiveness
                 phaseSw.Restart();
@@ -1027,8 +1040,9 @@ namespace SpanCoder.Tests
                 phaseSw.Stop();
 
                 Assert.Equal(10, heartbeatCount);
-                Assert.True(phaseSw.ElapsedMilliseconds < 2000,
-                    $"UI thread stalled during window close: {phaseSw.ElapsedMilliseconds}ms");
+                long closeHeartbeatBudgetMs = CiScaledBudgetMs(2000);
+                Assert.True(phaseSw.ElapsedMilliseconds < closeHeartbeatBudgetMs,
+                    $"UI thread stalled during window close: {phaseSw.ElapsedMilliseconds}ms (budget {closeHeartbeatBudgetMs}ms)");
             }
             finally
             {

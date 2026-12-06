@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.9
+
+- **CI Performance Budget Headroom:** Scale wall-clock UI performance budgets by 3x in `UiLayoutVisualAndPerfTests` when running under `CI=true` (while preserving strict local budgets) to prevent transient noisy-neighbor VM contention failures on `windows-latest`.
+
 ## v1.1.8
 
 - **Atomic Deduplicated Engine Save:** Skip redundant disk rewrites in `EngineHost.HandleSaveFile` when on-disk content already matches the saved document, and write atomically via temp file + replace otherwise to eliminate save-time truncation/locking races.

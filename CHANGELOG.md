@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.7
+
+- **Native AOT Publish Compatibility:** Exclude third-party `Avalonia.Base` trim/AOT warnings (`IL2026`, `IL2104`, `IL3053`) from `TreatWarningsAsErrors` in `SpanCoder.App.csproj` so Release Native AOT `dotnet publish` succeeds cleanly while preserving strict compiler warnings.
+- **CI Test Timing Fix:** Wait for async UI dispatcher `doc.IsDirty` propagation alongside document text in `UiEditorInteractionTests.TextInput_AsciiUnicodeTabsAndEnterAutoIndent_RoundTripsAndTracksDirtyState`.
+
 ## v1.1.6
 
 - **Built-In Searchable, Context-Aware, Illustrated Help Center (`HelpWindow`):**

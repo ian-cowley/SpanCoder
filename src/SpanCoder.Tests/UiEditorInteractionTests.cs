@@ -236,7 +236,7 @@ namespace SpanCoder.Tests
 
                 // Type ASCII + Unicode + Tab via TextInput
                 canvas.RaiseEvent(MakeTextInput(" abc 日本語 🚀\t"));
-                Assert.True(WaitForCondition(() => window.GetDocumentText(canvas.Document!).Contains("日本語 🚀\t", StringComparison.Ordinal)));
+                Assert.True(WaitForCondition(() => doc.IsDirty && window.GetDocumentText(canvas.Document!).Contains("日本語 🚀\t", StringComparison.Ordinal)));
 
                 Assert.True(doc.IsDirty);
                 Assert.Equal("edit.cs*", GetTabLabelText(window._activePane, 0));

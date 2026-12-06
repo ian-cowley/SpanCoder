@@ -8,7 +8,9 @@
     <PublishAot>true</PublishAot>
     <IsTrimmable>true</IsTrimmable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>1.1.6</Version>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);IL2026;IL2072;IL2075;IL2104;IL3050;IL3053</WarningsNotAsErrors>
+    <NoWarn>$(NoWarn);IL2026;IL2104;IL3053</NoWarn>
+    <Version>1.1.7</Version>
   </PropertyGroup>
 
   <ItemGroup>

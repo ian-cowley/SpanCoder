@@ -15,7 +15,7 @@
     <PackageVersion Include="Avalonia.Headless" Version="11.1.3" />
     <PackageVersion Include="Avalonia.Headless.XUnit" Version="11.1.3" />
     <PackageVersion Include="Avalonia.Themes.Fluent" Version="11.1.3" />
-    <PackageVersion Include="Glacier.Desktop" Version="1.2.4" />
+    <PackageVersion Include="Glacier.Desktop" Version="1.2.5" />
     <PackageVersion Include="Glacier.Graphics" Version="1.2.2" />
     <PackageVersion Include="Glacier.Grep" Version="1.1.1" />
     <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="3.3.4" />

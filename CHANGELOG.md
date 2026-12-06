@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.4
+
+- Aligned `Glacier.Desktop` package dependency to `1.2.5`.
+
 ## v1.1.3
 
 - Aligned `Glacier.Desktop` package dependency to `1.2.4`.

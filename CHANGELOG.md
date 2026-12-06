@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.10
+
+- **Thread-Safe `Document` & `PieceTable` Synchronization:** Synchronized concurrent read/write access in `PieceTable` and `Document` (including atomic `GetFullText`, `RentFullText`, and `GetLineAndColumnFromOffset` helpers for `EngineHost`, `EngineHost.LspDap`, and `IpcEngineConnection`), eliminating concurrent `PieceTable` enumeration and `_addedText` resize races during UI rendering, folding recomputation, and rapid batch edits.
+- **Concurrency Regression Coverage:** Added `CoreTests.Document_ConcurrentMutationsAndReads_AreThreadSafeAndNeverThrow` stressing 1,200 concurrent edits alongside parallel document readers.
+
 ## v1.1.9
 
 - **CI Performance Budget Headroom:** Scale wall-clock UI performance budgets by 3x in `UiLayoutVisualAndPerfTests` when running under `CI=true` (while preserving strict local budgets) to prevent transient noisy-neighbor VM contention failures on `windows-latest`.

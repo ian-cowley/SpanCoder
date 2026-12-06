@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.6
+
+- **Built-In Searchable, Context-Aware, Illustrated Help Center (`HelpWindow`):**
+  - Added a 100% offline, Native-AOT-safe Help Center (`F1`, **Help -> Help Center / Workspace Tour / Keyboard Shortcuts / About SpanCoder**, and `?` toolbar button) with instant full-text search, navigation history (`Back`/`Forward`), clickable **See Also** links, **Try It Now** actions, live `KeybindingsManager` shortcut keycaps, and a dynamic all-commands shortcut reference table.
+  - Added 18 comprehensive documentation topics (`HelpTopicsCatalog`) paired with 14 crisp vector mini-IDE illustrations (`HelpIllustrationFactory`) covering workspace layout, editing/gutter, split panes, find/replace, Command Palette, Vim & Zen Mode, Git/diff, DAP debugging, Terminal/Output/Performance, AI Agent & ghost text, Extensions, Remote/CRDT Collab, and Hardware/UF2 flashing.
+  - Wired context-aware `F1` resolution across `ShellWindow` overlays, sidebars, bottom tabs, Vim/Split modes, plus `F1` and `?` Help buttons in `SettingsWindow`, `FindReplaceFilesWindow`, `CollabSetupWindow`, `HardwareDeployWindow`, `InstallMicroPythonWindow`, and `NuGetManagerWindow`.
+- **Cross-Platform CI & Test Coverage:**
+  - Fixed `SidebarFileTree.GetDisplayNameForPath` to handle both `/` and `\` separators across Windows, Linux, and macOS, and enabled sequential execution (`DisableTestParallelization = true`) in `TestAppBuilder.cs` so `Avalonia.Headless` UI tests never race on `Dispatcher.UIThread` on macOS.
+  - Added `UiHelpSystemTests` (`13` headless tests) and live Windows `S15_HelpCenter_F1ContextSearchAndIllustrations` (`55/55` scenarios passing on Windows 11).
+
 ## v1.1.5
 
 - **P0 Real-Desktop Stability & Cross-OS Rendering Fixes:**

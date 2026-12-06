@@ -43,6 +43,7 @@ Inside the IDE, press `Ctrl+Shift+O` to open a folder or `Ctrl+Shift+L` for a `.
 
 ## What You Can Do
 
+- **Built-In Offline Help Center (`F1`)**: Press `F1` anywhere (or click **Help** / `?` in the toolbar and dialogs) for context-aware, searchable documentation with 18 topics, 14 illustrated mini-diagrams, live shortcut chips, and **Try It Now** actions.
 - **Large-File Editing & Split Views**: Edit buffers backed by `PieceTable` and SIMD-accelerated line indexing (`LineIndex`), split panes (`Ctrl+E, H`, `Ctrl+E, V`, `Ctrl+E, U`), fold `{}`/`#region` blocks and LSP folding ranges, or toggle Vim mode (`Ctrl+Alt+V`) and Zen Mode (`Ctrl+K, Z`).
 - **Workspace, LSP, and DAP Debugging**: Browse `.sln`, `.slnx`, and `.csproj` projects, manage NuGet packages, connect stdio LSP servers (`clangd`, `jdtls`, `csharp-ls`), inspect ErrorLens diagnostics and C# CodeLens reference counts, run embedded ConPTY/PTY terminals, and debug via `.spancoder/launch.json` DAP sessions.
 - **Git & Diff Inspection**: View gutter change markers, inline Git blame annotations, branch/commit controls, and side-by-side diffs.
@@ -64,7 +65,7 @@ dotnet test src/SpanCoder.Tests/SpanCoder.Tests.csproj -c Release
 ```
 
 For real, non-headless OS desktop UI testing (driving actual window launches, mouse clicks/drags, keystrokes, responsiveness checks, and screenshots), see `tools/SpanCoder.LiveUiRunner/`:
-- **Windows (`SpanCoder.LiveUiRunner.csproj`)**: 54-scenario UIA3 + Win32 `SendInput` runner (`net10.0-windows`).
+- **Windows (`SpanCoder.LiveUiRunner.csproj`)**: 55-scenario UIA3 + Win32 `SendInput` runner (`net10.0-windows`).
 - **Linux (`run_linux_live_ui_tests.py`)**: 32-scenario Mutter + Xwayland (`libX11` / `libXtst`) runner.
 
 ## Documentation

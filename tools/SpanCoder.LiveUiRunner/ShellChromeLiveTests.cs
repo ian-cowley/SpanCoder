@@ -17,6 +17,7 @@ public static class ShellChromeLiveTests
     private const ushort VK_DOWN = 0x28;
     private const ushort VK_P = 0x50;
     private const ushort VK_S = 0x53;
+    private const ushort VK_F1 = 0x70;
 
     private static readonly string[] TopLevelMenuNames =
     {
@@ -26,7 +27,8 @@ public static class ShellChromeLiveTests
         "Debug",
         "Tools",
         "Collab",
-        "Build"
+        "Build",
+        "Help"
     };
 
     private static readonly (string TopMenu, string ExpectedChild)[] TopMenuChecks =
@@ -37,7 +39,8 @@ public static class ShellChromeLiveTests
         ("Debug", "Start Debugging"),
         ("Tools", "Options"),
         ("Collab", "Host Collaboration Session"),
-        ("Build", "Deploy to Hardware")
+        ("Build", "Deploy to Hardware"),
+        ("Help", "Help Center")
     };
 
     private static readonly string[] BuiltInToolbarIds =
@@ -45,7 +48,8 @@ public static class ShellChromeLiveTests
         "Toolbar.Edit.ToggleLineComment",
         "Toolbar.Edit.ToggleBlockComment",
         "Toolbar.Build.HotReload",
-        "Toolbar.Build.DeployToHardware"
+        "Toolbar.Build.DeployToHardware",
+        "Toolbar.Help.Open"
     };
 
     private static readonly string[] ExtensionToolbarIds =
@@ -73,6 +77,7 @@ public static class ShellChromeLiveTests
         S12_ZenMode_EnterAndRestoreExactState(ctx);
         S13_WindowResize_1024x700_And_1280x800(ctx);
         S14_ExtensionToolbarAndStatusItems_LoadedLive(ctx);
+        S15_HelpCenter_F1ContextSearchAndIllustrations(ctx);
 
         EnsureBaselineChromeState(ctx);
     }
@@ -714,6 +719,97 @@ public static class ShellChromeLiveTests
         });
     }
 
+    private static void S15_HelpCenter_F1ContextSearchAndIllustrations(LiveUiContext ctx)
+    {
+        ctx.RunScenario("S15_HelpCenter_F1ContextSearchAndIllustrations", () =>
+        {
+            ctx.FocusMainWindow();
+            EnsureBaselineChromeState(ctx);
+            AutomationElement? helpWin = null;
+            string? shot = null;
+
+            try
+            {
+                ctx.SendKey(VK_F1);
+                helpWin = ctx.WaitForChildWindow(automationId: "Help.Window", timeoutMs: 5000);
+                ctx.EnsureTrue(helpWin != null, "Pressing F1 did not open Help.Window.");
+
+                var titleEl = ctx.FindByAutomationId(helpWin!, "Help.ContentTitle", 3500);
+                ctx.EnsureTrue(titleEl != null, "Help.ContentTitle not found inside Help.Window.");
+                string initialTitle = ctx.ReadElementText(titleEl!);
+                ctx.EnsureTrue(
+                    !string.IsNullOrWhiteSpace(initialTitle),
+                    "Help.ContentTitle was empty on Help.Window open.");
+
+                var searchBox = ctx.FindByAutomationId(helpWin!, "Help.SearchBox", 3500);
+                ctx.EnsureTrue(searchBox != null, "Help.SearchBox not found inside Help.Window.");
+                ctx.ClickElement(searchBox!);
+                ctx.ClearAndSendText("debugging");
+                ctx.Sleep(300);
+
+                var topicList = ctx.FindByAutomationId(helpWin!, "Help.TopicList", 3500);
+                ctx.EnsureTrue(topicList != null, "Help.TopicList not found inside Help.Window.");
+
+                var debugTopic = ctx.FindByName(topicList!, "Debugging & DAP", 3500)
+                              ?? ctx.FindByNameContains(topicList!, "Debugging", 2000);
+                ctx.EnsureTrue(
+                    debugTopic != null,
+                    "Searching 'debugging' in Help.SearchBox did not show 'Debugging & DAP' in Help.TopicList.");
+
+                ctx.ClickElement(debugTopic!);
+                string latestTitle = string.Empty;
+                ctx.EnsureTrue(
+                    WaitUntil(
+                        ctx,
+                        () =>
+                        {
+                            var currentTitleEl = ctx.FindByAutomationId(helpWin!, "Help.ContentTitle", 200);
+                            if (currentTitleEl == null)
+                            {
+                                return false;
+                            }
+
+                            latestTitle = ctx.ReadElementText(currentTitleEl);
+                            return latestTitle.Contains("Debugging", StringComparison.OrdinalIgnoreCase);
+                        },
+                        3500),
+                    $"Selecting 'Debugging & DAP' did not update Help.ContentTitle (got '{latestTitle}').");
+
+                ctx.EnsureTrue(
+                    ctx.FindByAutomationId(helpWin!, "Help.BackButton", 2500) != null
+                    && ctx.FindByAutomationId(helpWin!, "Help.ForwardButton", 2500) != null
+                    && ctx.FindByAutomationId(helpWin!, "Help.TryItButton", 2500) != null
+                    && ctx.FindByAutomationId(helpWin!, "Help.CloseButton", 2500) != null,
+                    "Expected Back, Forward, TryIt, and Close buttons inside Help.Window.");
+
+                IntPtr helpHwnd = new IntPtr(helpWin!.Current.NativeWindowHandle);
+                shot = ctx.CaptureScreenshot("win_s15_help_center.png", helpHwnd != IntPtr.Zero ? (IntPtr?)helpHwnd : null);
+
+                ctx.SendKey(VK_ESCAPE);
+                ctx.Sleep(250);
+                var stillOpen = ctx.WaitForChildWindow(automationId: "Help.Window", timeoutMs: 400);
+                if (stillOpen != null)
+                {
+                    ctx.CloseWindow(stillOpen);
+                }
+
+                helpWin = null;
+            }
+            finally
+            {
+                if (helpWin != null)
+                {
+                    SafeCleanup(() => ctx.CloseWindow(helpWin));
+                }
+
+                SafeCleanup(() => ctx.FocusMainWindow());
+            }
+
+            ctx.AssertResponsive();
+            return shot;
+        });
+    }
+
     private static AutomationElement RequireByAutomationId(LiveUiContext ctx, string automationId, int timeoutMs = 4000)
     {
         var el = ctx.FindByAutomationId(ctx.MainWindow, automationId, timeoutMs);
@@ -851,7 +947,8 @@ public static class ShellChromeLiveTests
     {
         EnsureSidebarVisible(ctx);
         var sidebarTabs = ctx.FindByAutomationId(ctx.MainWindow, "Shell.SidebarTabs", 1000);
-        if (sidebarTabs == null || ctx.FindByNameContains(sidebarTabs, "EXPLORER", 300) == null)
+        var explorerHeader = sidebarTabs != null ? ctx.FindByNameContains(sidebarTabs, "EXPLORER", 300) : null;
+        if (explorerHeader == null || !IsElementVisibleInstance(ctx, explorerHeader))
         {
             var explorerBtn = ctx.FindByAutomationId(ctx.MainWindow, "ActivityBar.Explorer", 2000);
             if (explorerBtn != null)

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -218,12 +219,45 @@ namespace SpanCoder.Shell
             AutomationProperties.SetAutomationId(_cancelBtn, "MicroPython.CloseButton");
             _cancelBtn.Click += (s, e) => Close();
 
+            var helpBtn = new Button
+            {
+                Content = "?",
+                Width = 28,
+                Height = 28,
+                Padding = new Thickness(0),
+                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
+                Foreground = new SolidColorBrush(Color.Parse("#9CDCFE")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(helpBtn, "MicroPython.HelpButton");
+            AutomationProperties.SetName(helpBtn, "UF2 Firmware Help");
+            ToolTip.SetTip(helpBtn, "Help (F1)");
+            helpBtn.Click += (_, _) => HelpWindow.ShowTopic(this, "hardware-micropython", null, "Flash UF2 Firmware");
+
+            buttonsLayout.Children.Add(helpBtn);
             buttonsLayout.Children.Add(refreshBtn);
             buttonsLayout.Children.Add(_installBtn);
             buttonsLayout.Children.Add(_cancelBtn);
             mainLayout.Children.Add(buttonsLayout);
 
             Content = mainLayout;
+
+            KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.F1)
+                {
+                    HelpWindow.ShowTopic(this, "hardware-micropython", null, "Flash UF2 Firmware");
+                    e.Handled = true;
+                }
+            };
 
             _targetVolumeComboBox.ItemsSource = new List<string> { "< Scanning drives... >" };
             _drivePaths.Add("");

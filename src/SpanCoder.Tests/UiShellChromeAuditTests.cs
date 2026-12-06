@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
@@ -255,6 +256,8 @@ namespace SpanCoder.Tests
                 Assert.Contains("Tools", topHeaders);
                 Assert.Contains("Collab", topHeaders);
                 Assert.Contains("Build", topHeaders);
+                Assert.Contains("Help", topHeaders);
+                Assert.Equal("Help", topHeaders[^1]);
 
                 var allMenus = CollectAllMenuItems(window._mainMenu);
                 Assert.NotEmpty(allMenus);
@@ -396,14 +399,15 @@ namespace SpanCoder.Tests
                 Assert.True(window._toolbarBorder.IsVisible);
                 var toolbar = GetToolbarPanel(window);
                 var buttons = toolbar.Children.OfType<Button>().ToList();
-                Assert.Equal(4, buttons.Count);
+                Assert.Equal(5, buttons.Count);
 
                 var expectedTooltips = new[]
                 {
                     "Toggle Line Comment (Ctrl+/)",
                     "Toggle Block Comment (Ctrl+Shift+/)",
                     "Hot Reload Changes (F4)",
-                    "Deploy to Microcontroller & Debug (F6)"
+                    "Deploy to Microcontroller & Debug (F6)",
+                    "Help Center (F1)"
                 };
 
                 for (int i = 0; i < buttons.Count; i++)
@@ -418,9 +422,11 @@ namespace SpanCoder.Tests
                     Assert.Equal(expectedTooltips[i], tip);
                     AssertCleanLabel(tip, $"Toolbar tooltip[{i}]");
 
-                    // All 4 default toolbar buttons now render clean SVG Path icons.
+                    // All 5 default toolbar buttons now render clean SVG Path icons.
                     Assert.IsType<Avalonia.Controls.Shapes.Path>(btn.Content);
                 }
+
+                Assert.Equal("Toolbar.Help.Open", AutomationProperties.GetAutomationId(buttons[4]));
 
                 // Verify debug toolbar buttons, bottom tabs, and extension details views are 100% mojibake-free
                 Assert.Equal(Dock.Top, window._bottomTabControl.TabStripPlacement);
@@ -473,7 +479,7 @@ namespace SpanCoder.Tests
             try
             {
                 var toolbar = GetToolbarPanel(window);
-                Assert.Equal(4, toolbar.Children.OfType<Button>().Count());
+                Assert.Equal(5, toolbar.Children.OfType<Button>().Count());
 
                 var manifest = new ExtensionManifest(
                     "sample-ext",
@@ -489,8 +495,8 @@ namespace SpanCoder.Tests
                 Dispatcher.UIThread.RunJobs();
 
                 var buttons = toolbar.Children.OfType<Button>().ToList();
-                Assert.Equal(5, buttons.Count);
-                var extBtn = buttons[4];
+                Assert.Equal(6, buttons.Count);
+                var extBtn = buttons[5];
                 Assert.True(extBtn.IsVisible);
                 Assert.Equal("Run Sample", ToolTip.GetTip(extBtn) as string);
                 Assert.NotNull(extBtn.Cursor);
@@ -502,7 +508,7 @@ namespace SpanCoder.Tests
 
                 fakeExt.RaiseExtensionUnregistered("sample-ext");
                 Dispatcher.UIThread.RunJobs();
-                Assert.Equal(4, toolbar.Children.OfType<Button>().Count());
+                Assert.Equal(5, toolbar.Children.OfType<Button>().Count());
             }
             finally
             {
@@ -1351,6 +1357,132 @@ namespace SpanCoder.Tests
             }
             finally
             {
+                CloseWindowCleanly(window);
+            }
+        }
+
+        [AvaloniaFact]
+        public void HelpMenu_CommandsShortcutsAndAboutDialog_AreRegisteredAndOrderedLast()
+        {
+            var window = CreateInitializedWindow(clearWorkspace: true, show: true);
+            try
+            {
+                var topHeaders = window._mainMenu.Items
+                    .OfType<MenuItem>()
+                    .Select(m => m.Header as string)
+                    .ToList();
+                Assert.Equal("Help", topHeaders[^1]);
+
+                var leaves = CollectLeafMenuItems(window._mainMenu)
+                    .ToDictionary(x => x.Path, x => x.Item, StringComparer.Ordinal);
+                Assert.True(leaves.ContainsKey("Help/Help Center"));
+                Assert.True(leaves.ContainsKey("Help/Workspace Tour"));
+                Assert.True(leaves.ContainsKey("Help/Keyboard Shortcuts Reference"));
+                Assert.True(leaves.ContainsKey("Help/About SpanCoder"));
+
+                var cmds = GetShellCommands().ToDictionary(c => c.Id, StringComparer.Ordinal);
+                Assert.Equal("F1", KeybindingsManager.NormalizeShortcut(cmds["Help.Open"].DefaultShortcut));
+                Assert.True(cmds.ContainsKey("Help.WorkspaceTour"));
+                Assert.True(cmds.ContainsKey("Help.Shortcuts"));
+                Assert.True(cmds.ContainsKey("Help.About"));
+
+                var toolbarHelpBtn = GetToolbarPanel(window).Children
+                    .OfType<Button>()
+                    .FirstOrDefault(b => AutomationProperties.GetAutomationId(b) == "Toolbar.Help.Open");
+                Assert.NotNull(toolbarHelpBtn);
+                Assert.Equal("Help Center (F1)", ToolTip.GetTip(toolbarHelpBtn!) as string);
+
+                // Invoke Help/About SpanCoder and verify styled About dialog opens cleanly
+                leaves["Help/About SpanCoder"].RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Dispatcher.UIThread.RunJobs();
+
+                var aboutWin = window.OwnedWindows
+                    .FirstOrDefault(w => AutomationProperties.GetAutomationId(w) == "About.Window");
+                Assert.NotNull(aboutWin);
+                Assert.Equal("About SpanCoder", aboutWin!.Title);
+                aboutWin.Close();
+                Dispatcher.UIThread.RunJobs();
+            }
+            finally
+            {
+                CloseWindowCleanly(window);
+            }
+        }
+
+        [AvaloniaFact]
+        public void HelpContextResolver_MapsShellOverlaysSidebarBottomAndEditorModes()
+        {
+            string originalVim = SettingsManager.Get("editor.vimEnabled");
+            var window = CreateInitializedWindow(clearWorkspace: true, show: true);
+            try
+            {
+                // Default Explorer + default Terminal (index 0) must not let Terminal shadow Explorer
+                Assert.Equal("welcome-tour", window.ResolveContextualHelpTopicId());
+
+                // Command Palette overlay
+                window.CommandPalette.Show(GetShellCommands());
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal("command-palette", window.ResolveContextualHelpTopicId());
+                window.CommandPalette.Hide();
+
+                // Find/Replace overlay
+                window._activePane.ShowFindReplace(false);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal("find-replace", window.ResolveContextualHelpTopicId());
+                window._activePane.FindReplaceOverlay!.IsVisible = false;
+
+                // Expanded Sidebar tabs
+                if (window._sidebarCol.Width.Value <= 0)
+                {
+                    window.ToggleSidebar();
+                }
+
+                window._sidebarTabControl.SelectedIndex = 1; // Source Control
+                Assert.Equal("git-source-control", window.ResolveContextualHelpTopicId());
+                window._sidebarTabControl.SelectedIndex = 2; // Debug
+                Assert.Equal("debugging-dap", window.ResolveContextualHelpTopicId());
+                window._sidebarTabControl.SelectedIndex = 3; // Extensions
+                Assert.Equal("extensions", window.ResolveContextualHelpTopicId());
+                window._sidebarTabControl.SelectedIndex = 4; // AI Chat
+                Assert.Equal("ai-agent", window.ResolveContextualHelpTopicId());
+                window._sidebarTabControl.SelectedIndex = 0; // Back to Explorer
+
+                // Non-default Bottom tabs (Output=1, Performance=2, Serial REPL=3, Find Results=4)
+                if (!window._bottomTabControl.IsVisible)
+                {
+                    window.ToggleBottomPanel();
+                }
+
+                window._bottomTabControl.SelectedIndex = 2;
+                Assert.Equal("terminal-output-perf", window.ResolveContextualHelpTopicId());
+                window._bottomTabControl.SelectedIndex = 3;
+                Assert.Equal("hardware-micropython", window.ResolveContextualHelpTopicId());
+                window._bottomTabControl.SelectedIndex = 4;
+                Assert.Equal("find-replace", window.ResolveContextualHelpTopicId());
+                window._bottomTabControl.SelectedIndex = 0;
+
+                // Vim Mode & Split Panes
+                if (!window._activePane.Canvas.VimEnabled)
+                {
+                    window.ToggleVim();
+                    Dispatcher.UIThread.RunJobs();
+                }
+
+                Assert.Equal("vim-mode", window.ResolveContextualHelpTopicId());
+
+                if (window._activePane.Canvas.VimEnabled)
+                {
+                    window.ToggleVim();
+                    Dispatcher.UIThread.RunJobs();
+                }
+
+                window.SplitActivePane(horizontal: true);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal("split-panes", window.ResolveContextualHelpTopicId());
+            }
+            finally
+            {
+                SettingsManager.Set("editor.vimEnabled", originalVim);
                 CloseWindowCleanly(window);
             }
         }

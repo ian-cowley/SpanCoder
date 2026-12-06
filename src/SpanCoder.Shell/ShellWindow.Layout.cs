@@ -67,6 +67,7 @@ namespace SpanCoder.Shell
             AddToolbarButton("Toggle Block Comment", "Edit.ToggleBlockComment", "Toggle Block Comment (Ctrl+Shift+/)");
             AddToolbarButton("Hot Reload", "Build.HotReload", "Hot Reload Changes (F4)");
             AddToolbarButton("Deploy & Debug", "Build.DeployToHardware", "Deploy to Microcontroller & Debug (F6)");
+            AddToolbarButton("Help Center", "Help.Open", "Help Center (F1)");
 
             // 2. Workspace Layout
             var workspaceGrid = new Grid();
@@ -1448,6 +1449,7 @@ namespace SpanCoder.Shell
                 Avalonia.Threading.Dispatcher.UIThread.Post(RebuildKeyBindings);
             };
             KeybindingsManager.KeybindingsChanged += _keybindingsChangedHandler;
+            this.Closed += (_, _) => HelpWindow.CloseActiveHelpWindow();
 
             // Apply and observe workbench settings
             _statusBarGrid.IsVisible = !string.Equals(SettingsManager.Get("workbench.statusBarVisible"), "false", StringComparison.OrdinalIgnoreCase);
@@ -1919,7 +1921,8 @@ namespace SpanCoder.Shell
             { "html-preview.show", ("M20,4 H4 C2.9,4 2,4.9 2,6 V18 C2,19.1 2.9,20 4,20 H20 C21.1,20 22,19.1 22,18 V6 C22,4.9 21.1,4 20,4 Z M20,18 H4 V6 H20 V18 Z M6,8 H10 V12 H6 V8 Z", "#D8A0DF") },
             { "languages.cargoBuild", ("M20,6 L12,2 L4,6 L12,10 L20,6 Z M4,8 V18 L12,22 L12,12 L4,8 Z M20,8 L12,12 V22 L20,18 V8 Z", "#F05032") },
 
-            { "prettier.format", ("M3,5 H21 V7 H3 Z M3,11 H21 V13 H3 Z M3,17 H15 V19 H3 Z", "#519ABA") }
+            { "prettier.format", ("M3,5 H21 V7 H3 Z M3,11 H21 V13 H3 Z M3,17 H15 V19 H3 Z", "#519ABA") },
+            { "Help.Open", ("M12,2 C6.48,2 2,6.48 2,12 C2,17.52 6.48,22 12,22 C17.52,22 22,17.52 22,12 C22,6.48 17.52,2 12,2 Z M12,20 C7.58,20 4,16.42 4,12 C4,7.58 7.58,4 12,4 C16.42,4 20,7.58 20,12 C20,16.42 16.42,20 12,20 Z M11,16 H13 V18 H11 Z M12,6.5 C9.9,6.5 8.5,7.8 8.5,9.7 H10.4 C10.4,8.7 11.1,8.1 12,8.1 C12.9,8.1 13.5,8.7 13.5,9.5 C13.5,10.2 13,10.6 12.1,11.2 C11.2,11.8 11,12.5 11,14 V14.5 H12.9 V14 C12.9,13.1 13.1,12.8 13.9,12.2 C14.9,11.6 15.5,10.7 15.5,9.4 C15.5,7.6 14,6.5 12,6.5 Z", "#4FC1FF") }
         };
 
         private void AddToolbarButton(string text, string commandId, string tooltip)

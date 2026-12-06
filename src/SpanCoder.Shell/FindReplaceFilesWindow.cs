@@ -72,6 +72,8 @@ namespace SpanCoder.Shell
             var tabsHeaderGrid = new Grid { Height = 35 };
             tabsHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             tabsHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+            tabsHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+            tabsHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
             // Find in Files Tab Header
             var findTabPanel = new StackPanel { Orientation = Orientation.Vertical, Margin = new Thickness(0, 0, 20, 0), Cursor = new Cursor(StandardCursorType.Hand) };
@@ -92,6 +94,31 @@ namespace SpanCoder.Shell
             replaceTabPanel.PointerPressed += (s, e) => SwitchTab(true);
             tabsHeaderGrid.Children.Add(replaceTabPanel);
             Grid.SetColumn(replaceTabPanel, 1);
+
+            var helpButton = new Button
+            {
+                Content = "?",
+                Width = 26,
+                Height = 26,
+                Padding = new Thickness(0),
+                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
+                Foreground = new SolidColorBrush(Color.Parse("#9CDCFE")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(helpButton, "FindFiles.HelpButton");
+            AutomationProperties.SetName(helpButton, "Find and Replace Help");
+            ToolTip.SetTip(helpButton, "Help (F1)");
+            helpButton.Click += (_, _) => HelpWindow.ShowTopic(this, "find-replace", null, "Find & Replace");
+            tabsHeaderGrid.Children.Add(helpButton);
+            Grid.SetColumn(helpButton, 3);
 
             mainGrid.Children.Add(tabsHeaderGrid);
             Grid.SetRow(tabsHeaderGrid, 0);
@@ -319,6 +346,11 @@ namespace SpanCoder.Shell
                 if (e.Key == Key.Escape)
                 {
                     Close();
+                    e.Handled = true;
+                }
+                else if (e.Key == Key.F1)
+                {
+                    HelpWindow.ShowTopic(this, "find-replace", null, "Find & Replace");
                     e.Handled = true;
                 }
             };

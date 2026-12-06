@@ -51,9 +51,10 @@ namespace SpanCoder.Shell
             mainGrid.RowDefinitions.Add(new RowDefinition(GridLength.Star)); // Inputs
             mainGrid.RowDefinitions.Add(new RowDefinition(GridLength.Auto)); // Buttons
 
-            // Header Layout (Title + Close X)
+            // Header Layout (Title + Help + Close X)
             var headerGrid = new Grid();
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
             var titleText = new TextBlock
@@ -66,6 +67,32 @@ namespace SpanCoder.Shell
             };
             headerGrid.Children.Add(titleText);
             Grid.SetColumn(titleText, 0);
+
+            var helpButton = new Button
+            {
+                Content = "?",
+                Width = 26,
+                Height = 26,
+                Padding = new Thickness(0),
+                Margin = new Thickness(0, 0, 6, 0),
+                Foreground = new SolidColorBrush(Color.Parse("#9CDCFE")),
+                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(helpButton, "Collab.HelpButton");
+            AutomationProperties.SetName(helpButton, "Collaboration Help");
+            ToolTip.SetTip(helpButton, "Help (F1)");
+            helpButton.Click += (_, _) => HelpWindow.ShowTopic(this, "remote-and-collab", null, "Live Share Collaboration");
+            headerGrid.Children.Add(helpButton);
+            Grid.SetColumn(helpButton, 1);
 
             var closeButton = new Button
             {
@@ -80,7 +107,7 @@ namespace SpanCoder.Shell
             };
             closeButton.Click += (s, e) => Close();
             headerGrid.Children.Add(closeButton);
-            Grid.SetColumn(closeButton, 1);
+            Grid.SetColumn(closeButton, 2);
 
             mainGrid.Children.Add(headerGrid);
             Grid.SetRow(headerGrid, 0);
@@ -239,6 +266,11 @@ namespace SpanCoder.Shell
                 else if (e.Key == Key.Escape)
                 {
                     Close();
+                    e.Handled = true;
+                }
+                else if (e.Key == Key.F1)
+                {
+                    HelpWindow.ShowTopic(this, "remote-and-collab", null, "Live Share Collaboration");
                     e.Handled = true;
                 }
             };

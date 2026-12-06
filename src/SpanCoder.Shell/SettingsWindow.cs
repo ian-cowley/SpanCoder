@@ -56,6 +56,31 @@ namespace SpanCoder.Shell
             };
             AutomationProperties.SetAutomationId(_searchBox, "Settings.SearchBox");
             _searchBox.TextChanged += (s, e) => RefreshSettingsList();
+
+            var helpBtn = new Button
+            {
+                Content = "?",
+                Width = 24,
+                Height = 24,
+                Padding = new Thickness(0),
+                Margin = new Thickness(2, 0, 4, 0),
+                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
+                Foreground = new SolidColorBrush(Color.Parse("#9CDCFE")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(helpBtn, "Settings.HelpButton");
+            AutomationProperties.SetName(helpBtn, "Settings Help");
+            ToolTip.SetTip(helpBtn, "Help (F1)");
+            helpBtn.Click += (_, _) => OpenContextualHelp();
+            _searchBox.InnerRightContent = helpBtn;
+
             searchPanel.Child = _searchBox;
             mainGrid.Children.Add(searchPanel);
             Grid.SetRow(searchPanel, 0);
@@ -103,8 +128,28 @@ namespace SpanCoder.Shell
 
             Content = mainGrid;
 
+            KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.F1)
+                {
+                    OpenContextualHelp();
+                    e.Handled = true;
+                }
+            };
+
             // Load categories
             LoadCategories();
+        }
+
+        private void OpenContextualHelp()
+        {
+            string selectedCat = _categoryList.SelectedItem as string ?? "All";
+            bool isShortcuts = string.Equals(selectedCat, "Keyboard Shortcuts", StringComparison.Ordinal);
+            HelpWindow.ShowTopic(
+                this,
+                isShortcuts ? "shortcuts-reference" : "settings-themes",
+                null,
+                isShortcuts ? "Keyboard Shortcuts" : "Settings");
         }
 
         private void LoadCategories()

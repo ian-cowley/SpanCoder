@@ -6,6 +6,7 @@ using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -204,6 +205,322 @@ namespace SpanCoder.Shell
         public static void DisconnectCollabCommand(ShellWindow window)
         {
             window.DisconnectCollabSession();
+        }
+
+        [Command("Help.Open", "Help Center", "Help", "F1")]
+        [MenuItem("Help.Open", "Help/Help Center", 10)]
+        public static void OpenHelpCenterCommand(ShellWindow window)
+        {
+            window.OpenContextualHelp();
+        }
+
+        [Command("Help.WorkspaceTour", "Workspace Tour", "Help", "")]
+        [MenuItem("Help.WorkspaceTour", "Help/Workspace Tour", 20)]
+        public static void OpenWorkspaceTourCommand(ShellWindow window)
+        {
+            window.OpenHelpTopic("welcome-tour", "Workspace Tour");
+        }
+
+        [Command("Help.Shortcuts", "Keyboard Shortcuts Reference", "Help", "")]
+        [MenuItem("Help.Shortcuts", "Help/Keyboard Shortcuts Reference", 30)]
+        public static void OpenKeyboardShortcutsReferenceCommand(ShellWindow window)
+        {
+            window.OpenHelpTopic("shortcuts-reference", "Keyboard Shortcuts");
+        }
+
+        [Command("Help.About", "About SpanCoder", "Help", "")]
+        [MenuItem("Help.About", "Help/About SpanCoder", 90)]
+        public static void OpenAboutDialogCommand(ShellWindow window)
+        {
+            window.ShowAboutDialog();
+        }
+
+        internal void OpenContextualHelp()
+        {
+            var (topicId, label) = ResolveContextualHelp();
+            OpenHelpTopic(topicId, label);
+        }
+
+        internal void OpenHelpTopic(string topicId, string? contextLabel)
+        {
+            HelpWindow.ShowTopic(this.IsVisible ? this : null, topicId, this, contextLabel);
+        }
+
+        internal void ExecuteHelpTryItCommand(string commandId)
+        {
+            if (!string.IsNullOrWhiteSpace(commandId))
+            {
+                OnCommandInvoked(commandId);
+            }
+        }
+
+        internal string ResolveContextualHelpTopicId() => ResolveContextualHelp().TopicId;
+
+        internal string ResolveContextualHelpLabel() => ResolveContextualHelp().Label;
+
+        /// <summary>
+        /// Resolves the Help Center topic and context badge matching the user's current IDE context.
+        /// Precedence:
+        /// 1. Keyboard-focused Bottom Panel tab (prevents default Terminal tab from shadowing other views)
+        /// 2. Active overlays (Command Palette, Find/Replace Overlay)
+        /// 3. Non-Explorer expanded Sidebar tab (Source Control, Debug, Extensions, AI Chat)
+        /// 4. Editor modes/layouts (Vim Mode, Split Panes, Git Diff document)
+        /// 5. Explicitly switched non-default Bottom Panel tab (Output, Performance, Serial REPL, Find Results)
+        /// 6. Default Workspace Tour ("welcome-tour")
+        /// </summary>
+        private (string TopicId, string Label) ResolveContextualHelp()
+        {
+            // 1. Focused Bottom Panel tab
+            if (_bottomTabControl != null && _bottomTabControl.IsVisible && _bottomTabControl.IsKeyboardFocusWithin)
+            {
+                if (TryResolveBottomPanelHelp(_bottomTabControl, out var focusedBottom))
+                {
+                    return focusedBottom;
+                }
+            }
+
+            // 2. Active overlays
+            if (_commandPalette != null && _commandPalette.IsVisible)
+            {
+                return ("command-palette", "Command Palette");
+            }
+
+            if (_activePane?.FindReplaceOverlay != null && _activePane.FindReplaceOverlay.IsVisible)
+            {
+                return ("find-replace", "Find & Replace");
+            }
+
+            // 3. Expanded non-Explorer Sidebar view
+            if (_sidebarCol != null && _sidebarCol.Width.Value > 0 &&
+                _sidebarTabControl != null && _sidebarTabControl.IsVisible)
+            {
+                string sideTitle = GetTabHeaderTitle(_sidebarTabControl);
+                if (sideTitle.Contains("Source Control", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("git-source-control", "Source Control");
+                }
+
+                if (sideTitle.Contains("Debug", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("debugging-dap", "Run and Debug");
+                }
+
+                if (sideTitle.Contains("Extensions", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("extensions", "Extensions");
+                }
+
+                if (sideTitle.Contains("AI Chat", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("ai-agent", "AI Chat");
+                }
+            }
+
+            // 4. Editor mode / split panes / git diff
+            if (_activePane?.Canvas != null && _activePane.Canvas.VimEnabled)
+            {
+                return ("vim-mode", "Vim Mode");
+            }
+
+            if (_editorPanes.Count > 1)
+            {
+                return ("split-panes", "Split Panes");
+            }
+
+            if (_activeDocument?.FilePath != null &&
+                _activeDocument.FilePath.StartsWith("gitdiff://", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("git-source-control", "Git Diff");
+            }
+
+            // 5. Non-default selected Bottom Panel tab (SelectedIndex > 0 avoids shadowing Explorer with default Terminal)
+            if (_bottomTabControl != null && _bottomTabControl.IsVisible && _bottomTabControl.SelectedIndex > 0)
+            {
+                if (TryResolveBottomPanelHelp(_bottomTabControl, out var selectedBottom))
+                {
+                    return selectedBottom;
+                }
+            }
+
+            // 6. Default
+            return ("welcome-tour", "Workspace Tour");
+        }
+
+        private static bool TryResolveBottomPanelHelp(TabControl bottomTabControl, out (string TopicId, string Label) result)
+        {
+            string title = GetTabHeaderTitle(bottomTabControl);
+            if (title.Contains("Serial REPL", StringComparison.OrdinalIgnoreCase))
+            {
+                result = ("hardware-micropython", "Serial REPL");
+                return true;
+            }
+
+            if (title.Contains("Find Results", StringComparison.OrdinalIgnoreCase))
+            {
+                result = ("find-replace", "Find Results");
+                return true;
+            }
+
+            if (title.Contains("Terminal", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("Output", StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("Performance", StringComparison.OrdinalIgnoreCase))
+            {
+                result = ("terminal-output-perf", title);
+                return true;
+            }
+
+            result = default;
+            return false;
+        }
+
+        private static string GetTabHeaderTitle(TabControl tabControl)
+        {
+            if (tabControl.SelectedItem is not TabItem tab)
+            {
+                return string.Empty;
+            }
+
+            if (tab.Header is string text)
+            {
+                return text;
+            }
+
+            if (tab.Header is TextBlock tb)
+            {
+                return tb.Text ?? string.Empty;
+            }
+
+            if (tab.Header is Panel panel)
+            {
+                return panel.Children
+                    .OfType<TextBlock>()
+                    .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Text))
+                    ?.Text ?? string.Empty;
+            }
+
+            return tab.Header?.ToString() ?? string.Empty;
+        }
+
+        internal void ShowAboutDialog()
+        {
+            var aboutWin = new Window
+            {
+                Title = "About SpanCoder",
+                Width = 460,
+                Height = 320,
+                CanResize = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = new SolidColorBrush(Color.Parse("#1E1E1E"))
+            };
+            AutomationProperties.SetAutomationId(aboutWin, "About.Window");
+
+            var root = new StackPanel
+            {
+                Margin = new Thickness(24, 20),
+                Spacing = 10
+            };
+
+            root.Children.Add(new TextBlock
+            {
+                Text = "SpanCoder IDE v1.1.5",
+                Foreground = Brushes.White,
+                FontSize = 20,
+                FontWeight = FontWeight.Bold
+            });
+
+            root.Children.Add(new TextBlock
+            {
+                Text = ".NET 10 + Avalonia UI • Native AOT Ready",
+                Foreground = new SolidColorBrush(Color.Parse("#4FC1FF")),
+                FontSize = 13,
+                FontWeight = FontWeight.SemiBold
+            });
+
+            root.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(Color.Parse("#252526")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(12, 10),
+                Child = new StackPanel
+                {
+                    Spacing = 6,
+                    Children =
+                    {
+                        new TextBlock
+                        {
+                            Text = "License: MIT License",
+                            Foreground = Brushes.LightGray,
+                            FontSize = 12
+                        },
+                        new TextBlock
+                        {
+                            Text = "Credits: SpanCoder Core Engine, Native C#/Python/Rust LSP & DAP Integration, Real-Time Performance Profiler, Collaboration CRDTs, and Hardware UF2/Serial Studio.",
+                            Foreground = new SolidColorBrush(Color.Parse("#CCCCCC")),
+                            FontSize = 11.5,
+                            TextWrapping = TextWrapping.Wrap
+                        }
+                    }
+                }
+            });
+
+            var buttonRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Spacing = 10,
+                Margin = new Thickness(0, 14, 0, 0)
+            };
+
+            var openHelpBtn = new Button
+            {
+                Content = "Open Help Center",
+                Background = new SolidColorBrush(Color.Parse("#0E639C")),
+                Foreground = Brushes.White,
+                Padding = new Thickness(14, 7),
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(openHelpBtn, "About.OpenHelpButton");
+            openHelpBtn.Click += (_, _) =>
+            {
+                aboutWin.Close();
+                OpenHelpTopic("welcome-tour", "About SpanCoder");
+            };
+
+            var closeBtn = new Button
+            {
+                Content = "Close",
+                Background = new SolidColorBrush(Color.Parse("#3E3E42")),
+                Foreground = Brushes.White,
+                Padding = new Thickness(14, 7),
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(closeBtn, "About.CloseButton");
+            closeBtn.Click += (_, _) => aboutWin.Close();
+
+            buttonRow.Children.Add(openHelpBtn);
+            buttonRow.Children.Add(closeBtn);
+            root.Children.Add(buttonRow);
+
+            aboutWin.Content = root;
+            aboutWin.KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.Escape)
+                {
+                    e.Handled = true;
+                    aboutWin.Close();
+                }
+            };
+
+            if (this.IsVisible)
+            {
+                aboutWin.Show(this);
+            }
+            else
+            {
+                aboutWin.Show();
+            }
         }
 
         public async Task HostCollabSessionAsync()

@@ -96,6 +96,11 @@ namespace SpanCoder.Shell
                     _searchBox?.SelectAll();
                     e.Handled = true;
                 }
+                else if (e.Key == Key.F1)
+                {
+                    HelpWindow.ShowTopic(this, "nuget-and-build", null, "NuGet Package Manager");
+                    e.Handled = true;
+                }
             };
 
             // Main Grid
@@ -191,10 +196,34 @@ namespace SpanCoder.Shell
             };
             _prereleaseCheck.IsCheckedChanged += (s, e) => { if (_currentTab == TabType.Browse) ExecuteSearch(); };
 
+            var helpBtn = new Button
+            {
+                Content = "?",
+                Width = 26,
+                Height = 26,
+                Padding = new Thickness(0),
+                Background = new SolidColorBrush(Color.Parse("#2D2D30")),
+                Foreground = new SolidColorBrush(Color.Parse("#9CDCFE")),
+                BorderBrush = new SolidColorBrush(Color.Parse("#3E3E42")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                FontSize = 12,
+                FontWeight = FontWeight.Bold,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = new Cursor(StandardCursorType.Hand)
+            };
+            AutomationProperties.SetAutomationId(helpBtn, "NuGet.HelpButton");
+            AutomationProperties.SetName(helpBtn, "NuGet Help");
+            ToolTip.SetTip(helpBtn, "Help (F1)");
+            helpBtn.Click += (_, _) => HelpWindow.ShowTopic(this, "nuget-and-build", null, "NuGet Package Manager");
+
             controlsPanel.Children.Add(_searchBox);
             controlsPanel.Children.Add(_searchBtn);
             controlsPanel.Children.Add(_refreshBtn);
             controlsPanel.Children.Add(_prereleaseCheck);
+            controlsPanel.Children.Add(helpBtn);
             headerGrid.Children.Add(controlsPanel);
             Grid.SetColumn(controlsPanel, 2);
 

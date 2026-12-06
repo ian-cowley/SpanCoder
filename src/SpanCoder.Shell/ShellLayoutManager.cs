@@ -81,8 +81,8 @@ namespace SpanCoder.Shell
                 }
             }
 
-            // Rearrange root menus so that they follow: File, Edit, View, Debug, Tools, Collab
-            var desiredOrder = new List<string> { "File", "Edit", "View", "Debug", "Tools", "Collab" };
+            // Rearrange root menus so that they follow: File, Edit, View, Debug, Tools, Collab, Build, Help
+            var desiredOrder = new List<string> { "File", "Edit", "View", "Debug", "Tools", "Collab", "Build", "Help" };
             var rootList = mainMenu.Items.OfType<MenuItem>().ToList();
             mainMenu.Items.Clear();
             foreach (var header in desiredOrder)

@@ -164,10 +164,20 @@ namespace SpanCoder.Shell
             }
         }
 
+        private static readonly char[] CrossPlatformSeparators = { '/', '\\' };
+
         internal static string GetDisplayNameForPath(string path)
         {
-            string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            string name = Path.GetFileName(trimmed);
+            if (string.IsNullOrEmpty(path)) return path;
+
+            string trimmed = path.TrimEnd(CrossPlatformSeparators);
+            if (trimmed.Length == 0 || (trimmed.Length == 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':'))
+            {
+                return path;
+            }
+
+            int lastSep = trimmed.LastIndexOfAny(CrossPlatformSeparators);
+            string name = lastSep >= 0 ? trimmed[(lastSep + 1)..] : trimmed;
             return string.IsNullOrEmpty(name) ? path : name;
         }
 

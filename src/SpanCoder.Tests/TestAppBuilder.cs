@@ -6,6 +6,7 @@ using Avalonia.Headless;
 using SpanCoder.App;
 
 [assembly: AvaloniaTestApplication(typeof(SpanCoder.Tests.TestAppBuilder))]
+[assembly: Xunit.CollectionBehavior(DisableTestParallelization = true)]
 
 namespace SpanCoder.Tests
 {

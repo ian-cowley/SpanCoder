@@ -59,6 +59,9 @@ Built-in `[Command]` defaults verified in `SpanCoder.Shell`:
 | `Build.DeployToHardware` | Deploy to Hardware | `F6` |
 | `Tools.HardwareConfig` | Hardware Debug Configuration | `Ctrl+Shift+D` |
 | `Collab.Host` / `Join` / `Disconnect` | Host, join, or leave CRDT session | Menu (`Collab`) |
+| `Help.Open` / `WorkspaceTour` / `Shortcuts` | Open context-aware Help Center / Tour / Shortcuts | `F1` / Menu (`Help`) |
+
+Inside the IDE, press `F1` (or click `?` in the toolbar and dialogs) to open the searchable, illustrated **Help Center** directly to the active feature, or browse [the documentation](README.md#documentation).
 
 Custom keybindings persist in `%APPDATA%/SpanCoder/keybindings.json` (or the file path set in `SPANCODER_KEYBINDINGS_PATH`) via `SettingsWindow`.
 

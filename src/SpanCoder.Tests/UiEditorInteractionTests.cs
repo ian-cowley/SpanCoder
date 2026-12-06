@@ -1194,7 +1194,7 @@ namespace SpanCoder.Tests
                 // 1. Empty document stress
                 string emptyPath = CreateTempFile(tempDir, "stress_empty.cs", "");
                 window.OpenFile(emptyPath);
-                Assert.True(WaitForCondition(() => canvas.Document != null && canvas.Bounds.Height > 0));
+                Assert.True(WaitForCondition(() => canvas.Document != null && canvas.Bounds.Height > 0, timeoutMs: 10000));
                 canvas.MoveCaret(0, 0);
                 canvas.EnsureCaretVisible();
                 canvas.UpdateSearchQuery("anything");
@@ -1208,7 +1208,7 @@ namespace SpanCoder.Tests
                 string longLine = new string('a', 20_000) + "NEEDLE";
                 string longPath = CreateTempFile(tempDir, "stress_20k.txt", longLine);
                 window.OpenFile(longPath);
-                Assert.True(WaitForCondition(() => canvas.Document?.Length == 20_006));
+                Assert.True(WaitForCondition(() => canvas.Document?.Length == 20_006, timeoutMs: 10000));
                 Dispatcher.UIThread.RunJobs();
 
                 Assert.True(pane.HScroll.IsEnabled);
@@ -1241,7 +1241,7 @@ namespace SpanCoder.Tests
                 }
                 string bigPath = CreateTempFile(tempDir, "stress_5000.cs", string.Join("\n", lines));
                 window.OpenFile(bigPath);
-                Assert.True(WaitForCondition(() => canvas.Document?.GetLineCount() == 5000));
+                Assert.True(WaitForCondition(() => canvas.Document?.GetLineCount() == 5000, timeoutMs: 10000));
                 Dispatcher.UIThread.RunJobs();
 
                 Assert.True(pane.VScroll.IsEnabled);

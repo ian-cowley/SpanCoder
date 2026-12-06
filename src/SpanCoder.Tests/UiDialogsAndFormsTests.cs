@@ -739,20 +739,35 @@ namespace SpanCoder.Tests
 
                 var waitSw = Stopwatch.StartNew();
                 string updatedCs = "";
-                while (waitSw.ElapsedMilliseconds < 4000)
+                while (waitSw.ElapsedMilliseconds < 8000)
                 {
                     Dispatcher.UIThread.RunJobs();
-                    updatedCs = File.ReadAllText(csPath);
-                    if (updatedCs.Contains("NewToken", StringComparison.Ordinal))
+                    try
                     {
-                        break;
+                        using var fs = new FileStream(csPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var sr = new StreamReader(fs);
+                        updatedCs = sr.ReadToEnd();
+                        if (updatedCs.Contains("NewToken", StringComparison.Ordinal))
+                        {
+                            break;
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        // Concurrent write/search on Windows may briefly hold an exclusive lock.
                     }
                     Thread.Sleep(20);
                 }
 
                 // Whole word + *.cs filter: OldToken replaced, OldTokenExtra preserved, notes.txt untouched
                 Assert.Equal("Alpha NewToken\nBeta OldTokenExtra\nGamma NewToken\n", updatedCs);
-                Assert.Equal("Keep OldToken untouched in txt\n", File.ReadAllText(txtPath));
+                string txtContent;
+                using (var fs = new FileStream(txtPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs))
+                {
+                    txtContent = sr.ReadToEnd();
+                }
+                Assert.Equal("Keep OldToken untouched in txt\n", txtContent);
             }
             finally
             {

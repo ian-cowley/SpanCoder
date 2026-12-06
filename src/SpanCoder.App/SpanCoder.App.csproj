@@ -10,7 +10,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <WarningsNotAsErrors>$(WarningsNotAsErrors);IL2026;IL2072;IL2075;IL2104;IL3050;IL3053</WarningsNotAsErrors>
     <NoWarn>$(NoWarn);IL2026;IL2104;IL3053</NoWarn>
-    <Version>1.1.7</Version>
+    <Version>1.1.8</Version>
   </PropertyGroup>
 
   <ItemGroup>

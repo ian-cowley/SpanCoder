@@ -226,7 +226,48 @@ namespace SpanCoder.Engine
                     char[] buffer = new char[doc.Length];
                     doc.PieceTable.GetText(0, doc.Length, buffer);
                     string text = new string(buffer);
-                    File.WriteAllText(doc.FilePath, text);
+                    bool alreadyMatchesDisk = false;
+                    if (File.Exists(doc.FilePath))
+                    {
+                        try
+                        {
+                            using var fs = new FileStream(doc.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                            alreadyMatchesDisk = string.Equals(sr.ReadToEnd(), text, StringComparison.Ordinal);
+                        }
+                        catch (IOException)
+                        {
+                            alreadyMatchesDisk = false;
+                        }
+                    }
+
+                    if (!alreadyMatchesDisk)
+                    {
+                        string? dir = Path.GetDirectoryName(doc.FilePath);
+                        if (string.IsNullOrEmpty(dir))
+                        {
+                            dir = ".";
+                        }
+                        Directory.CreateDirectory(dir);
+                        string tempPath = Path.Combine(dir, $".{Path.GetFileName(doc.FilePath)}.{Guid.NewGuid():N}.tmp");
+                        try
+                        {
+                            File.WriteAllText(tempPath, text);
+                            File.Move(tempPath, doc.FilePath, overwrite: true);
+                        }
+                        catch
+                        {
+                            try
+                            {
+                                if (File.Exists(tempPath)) File.Delete(tempPath);
+                            }
+                            catch
+                            {
+                                // Best effort temp cleanup
+                            }
+                            throw;
+                        }
+                    }
                     Log($"ProcessMessage SaveFile: Saved {doc.FilePath}");
 
                     // Send response back

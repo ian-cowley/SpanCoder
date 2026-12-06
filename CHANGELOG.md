@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.8
+
+- **Atomic Deduplicated Engine Save:** Skip redundant disk rewrites in `EngineHost.HandleSaveFile` when on-disk content already matches the saved document, and write atomically via temp file + replace otherwise to eliminate save-time truncation/locking races.
+- **Windows CI Test Stabilization:** Retry transient Windows file-sharing locks in `UiDialogsAndFormsTests.FindReplaceFilesWindow_ReplaceAll_RespectsWholeWordFileFilterAndDoesNotBlock` and extend CI load timeout to 10s in `UiEditorInteractionTests.BoundaryStress_EmptyDoc20kCharLineAnd5000Lines_NavigateScrollSearchAndRenderSafely`.
+
 ## v1.1.7
 
 - **Native AOT Publish Compatibility:** Exclude third-party `Avalonia.Base` trim/AOT warnings (`IL2026`, `IL2104`, `IL3053`) from `TreatWarningsAsErrors` in `SpanCoder.App.csproj` so Release Native AOT `dotnet publish` succeeds cleanly while preserving strict compiler warnings.

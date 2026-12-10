@@ -1,10 +1,13 @@
+![Glacier.SpanCoder Banner](assets/banner.jpg)
+
 # SpanCoder IDE
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.SpanCoder` (SpanCoder IDE, `v1.1.12`) is a cross-platform code editor and integrated development environment built on .NET 10 and Avalonia UI. It separates UI rendering, text buffer indexing, AI tool execution, and extensions into isolated processes communicating over authenticated TCP IPC sockets.
+`Glacier.SpanCoder` (SpanCoder IDE, `v1.1.12`) is a cross-platform code editor and integrated development environment built on .NET 10+ and Avalonia UI. It separates UI rendering, text buffer indexing, AI tool execution, and extensions into isolated processes communicating over authenticated TCP IPC sockets.
 
 Because heavy files, plugins, and language servers run outside the UI process (`SpanCoder.Engine` and plugin host processes), editing multi-megabyte files or running tools and formatters does not freeze the Avalonia UI thread, and an engine restart replays buffered edits automatically.
 

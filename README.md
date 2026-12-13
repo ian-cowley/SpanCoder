@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
-[![Build & Release](https://github.com/ian-cowley/Glacier.SpanCoder/actions/workflows/release.yml/badge.svg)](https://github.com/ian-cowley/Glacier.SpanCoder/actions/workflows/release.yml)
+[![Build & Release](https://github.com/ian-cowley/SpanCoder/actions/workflows/release.yml/badge.svg)](https://github.com/ian-cowley/SpanCoder/actions/workflows/release.yml)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 [![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-0891b2.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
@@ -20,8 +20,8 @@ Because large files, language servers, and formatters execute outside the Avalon
 ## Quick Start
 
 ```powershell
-git clone https://github.com/ian-cowley/Glacier.SpanCoder.git
-cd Glacier.SpanCoder
+git clone https://github.com/ian-cowley/SpanCoder.git
+cd SpanCoder
 dotnet build SpanCoder.slnx -c Release
 dotnet run --project src/SpanCoder.App/SpanCoder.App.csproj
 ```

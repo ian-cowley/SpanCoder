@@ -15,7 +15,7 @@ We welcome contributions of all forms—bug reports, feature requests, documenta
 
 ### Pull Requests
 1. Fork the repository and create your branch from `main`.
-2. Ensure the code compiles cleanly and adheres to the project's coding standards.
+2. Verify the code compiles cleanly and adheres to the project's coding standards.
 3. Keep changes focused. Avoid bundling unrelated fixes together.
 4. Run all unit and headless UI tests before submitting:
    ```bash
@@ -26,5 +26,5 @@ We welcome contributions of all forms—bug reports, feature requests, documenta
 
 ## Coding Style & Architecture guidelines
 * **Process Boundary Isolation**: Core editor Canvas (`SpanCoder.App`) and Core text buffer (`SpanCoder.Engine`) are decoupled. Keep extension and debugger hooks asynchronous and out-of-process.
-* **Native AOT Trimming**: Ensure new C# implementations do not use runtime reflection. Rely on compile-time Source Generators (`[Command]`, `[MenuItem]`) for command routing.
+* **Native AOT Trimming**: Keep new C# implementations free of runtime reflection. Rely on compile-time Source Generators (`[Command]`, `[MenuItem]`) for command routing.
 * **Zero Allocation Path**: Keep the main text-rendering and line-slicing loops allocation-free using `ReadOnlySpan<char>` and pooled buffers where possible.

@@ -4,83 +4,74 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
-[![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
+[![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
+[![Build & Release](https://github.com/ian-cowley/Glacier.SpanCoder/actions/workflows/release.yml/badge.svg)](https://github.com/ian-cowley/Glacier.SpanCoder/actions/workflows/release.yml)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
+[![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-0891b2.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.SpanCoder` (SpanCoder IDE, `v1.1.12`) is a cross-platform code editor and integrated development environment built on .NET 10+ and Avalonia UI. It separates UI rendering, text buffer indexing, AI tool execution, and extensions into isolated processes communicating over authenticated TCP IPC sockets.
+`Glacier.SpanCoder` (**SpanCoder IDE**, `v1.1.12`) is a cross-platform code editor and IDE built on `.NET 10+` and Avalonia UI. It isolates UI rendering, text buffer indexing, AI tool execution, and extensions into separate processes over authenticated binary TCP IPC sockets.
 
-Because heavy files, plugins, and language servers run outside the UI process (`SpanCoder.Engine` and plugin host processes), editing multi-megabyte files or running tools and formatters does not freeze the Avalonia UI thread, and an engine restart replays buffered edits automatically.
+Because large files, language servers, and formatters execute outside the Avalonia UI process (`SpanCoder.Engine` and plugin hosts), editing multi-megabyte source files stays fluid, and an engine crash automatically respawns and replays buffered edits from `IpcEngineConnection`.
+
+![Glacier.SpanCoder Overview](assets/overview.jpg)
 
 ![SpanCoder IDE Interface](docs/images/spancoder_ide_interface.png)
 
-## Install
+## Quick Start
 
-Clone and run from source with the .NET 10 SDK:
-
-```bash
+```powershell
 git clone https://github.com/ian-cowley/Glacier.SpanCoder.git
 cd Glacier.SpanCoder
 dotnet build SpanCoder.slnx -c Release
 dotnet run --project src/SpanCoder.App/SpanCoder.App.csproj
 ```
 
-To publish a Native AOT desktop binary (with `SpanCoder.App.csproj` excluding third-party `Avalonia.Base` trim warnings `IL2026`, `IL2104`, and `IL3053` from `TreatWarningsAsErrors`):
+Connect the UI client to a headless remote engine over TCP or SSH tunnel:
 
-```bash
-dotnet publish src/SpanCoder.App/SpanCoder.App.csproj -c Release -r win-x64 --self-contained -p:PublishAot=true -p:OptimizationPreference=Speed -p:TrimMode=link
-```
-
-## Quick Start
-
-```bash
-# 1. Open the desktop IDE locally (spawns SpanCoder.Engine automatically)
-dotnet run --project src/SpanCoder.App/SpanCoder.App.csproj
-
-# 2. Or start a headless remote engine and connect the UI client over TCP/SSH tunnel
-export SPANCODER_IPC_TOKEN="replace-with-shared-secret"
+```powershell
+$env:SPANCODER_IPC_TOKEN = "replace-with-shared-secret"
 ./SpanCoder.Engine --listen --port 5001
 dotnet run --project src/SpanCoder.App/SpanCoder.App.csproj -- --connect 127.0.0.1:5001 --map-path "C:\local\repo=/remote/repo"
 ```
 
-Inside the IDE, press `Ctrl+Shift+O` to open a folder or `Ctrl+Shift+L` for a `.sln`/`.slnx` solution, `Ctrl+Shift+P` for Search Everywhere, `F5` to start debugging, and `Ctrl+,` for Settings.
+Run tests (`dotnet test src/SpanCoder.Tests/SpanCoder.Tests.csproj -c Release`) or publish Native AOT (`dotnet publish src/SpanCoder.App/SpanCoder.App.csproj -c Release -r win-x64 --self-contained -p:PublishAot=true -p:OptimizationPreference=Speed -p:TrimMode=link`).
 
-## What You Can Do
+## Key Capabilities
 
-- **Built-In Offline Help Center (`F1`)**: Press `F1` anywhere (or click **Help** / `?` in the toolbar and dialogs) for context-aware, searchable documentation with 18 topics, 14 illustrated mini-diagrams, live shortcut chips, and **Try It Now** actions.
-- **Large-File Editing & Split Views**: Edit thread-safe `Document` and `PieceTable` buffers backed by SIMD-accelerated line indexing (`LineIndex`), share undo/redo and dirty state across split panes (`Ctrl+E, H`, `Ctrl+E, V`, `Ctrl+E, U`), save atomically with deduplicated disk writes (`EngineHost.HandleSaveFile` and `AtomicFileWriter`), fold `{}`/`#region` blocks and LSP ranges, or toggle Vim mode (`Ctrl+Alt+V`) and Zen Mode (`Ctrl+K, Z`).
-- **Workspace, LSP, and DAP Debugging**: Browse `.sln`, `.slnx`, and `.csproj` projects, manage NuGet packages, connect non-blocking per-extension stdio LSP servers (`clangd`, `jdtls`, `csharp-ls`), inspect ErrorLens diagnostics and C# CodeLens reference counts, run embedded Windows ConPTY or CLR-safe out-of-process Unix `/usr/bin/script` PTY terminals (`PtyHost`), and debug via `.spancoder/launch.json` with symlink-safe `gdbPath` validation (`IsSafeDebuggerPath`).
-- **Git & Diff Inspection**: View gutter change markers, inline Git blame annotations, branch/commit controls, and side-by-side diffs.
-- **Embedded AI Agent & Local Ollama Completions**: Chat with OpenAI, Gemini, or local Ollama models with workspace tool calls, manual command approval or YOLO mode, DPAPI or AES-256-GCM V3 AAD (`"SPN\x03"`) encrypted API keys (`DpapiHelper`), and offline Fill-in-the-Middle ghost text.
-- **Out-of-Process Extensions**: Bundle `Languages` (`.py`, `.cpp`, `.rs`, `.go`, `.c`, `.h`, `.java`), `Prettier`, and `HtmlPreview` plugins over authenticated loopback sockets.
-- **Remote Engine, CRDT Collaboration & Microcontroller Tooling**: Attach the UI to remote headless engines (`--connect` / `--map-path`), co-edit files over sequence CRDT WebSockets (`Collab`), open a Serial REPL, flash verified 512-byte `.uf2` images, and deploy/debug via GDB DAP (`HardwareDeployWindow`).
+| Area | Core Components | Engineering Edge |
+| :--- | :--- | :--- |
+| **Editing & Split Panes** | `PieceTable`, `LineIndex`, `TextEditorCanvas`, `EngineHost` | `Vector<long>` SIMD line indexing, atomic deduplicated saves, `{}`/`#region` folding, Vim & Zen modes |
+| **Workspace, LSP & DAP** | `SidebarFileTree`, `LspClient`, `PtyHost`, `IsSafeDebuggerPath` | `.sln`/`.slnx` tree, ErrorLens/CodeLens, Windows ConPTY / out-of-process Unix `/usr/bin/script` PTY, symlink-safe GDB/DAP |
+| **AI, Extensions & Collab** | `AiChatPanel`, `ExtensionManager`, `CrdtDocument`, `DpapiHelper` | OpenAI/Gemini/Ollama completions, DPAPI / AES-256-GCM V3 (`"SPN\x03"`) keys, out-of-process plugins, WebSocket CRDT |
+| **Help & Live UI QA** | `HelpWindow` (`F1`), `SpanCoder.LiveUiRunner` | 18 offline help topics with 14 mini-diagrams; 56 Windows UIA3 + 32 Linux Mutter live UI scenarios |
 
 ## Platform & Compatibility
 
-- **Runtime**: .NET 10.0 (`net10.0`) with Avalonia 11.1 (`SkiaSharp` canvas rendering) across Windows (ConPTY + DPAPI), Linux, and macOS (out-of-process `/usr/bin/script` PTY + AES-256-GCM V3 AAD fallback). Native AOT publishing is verified on `win-x64`, `linux-x64`, and `osx-arm64`.
-- **Optional Local Services**: Ollama (`http://localhost:11434`, defaults to `qwen2.5-coder:1.5b` / `qwen2.5-coder:7b`) for offline ghost text, plus external LSP/DAP executables (`clangd`, `jdtls`, `gdb-multiarch`) when used.
+`SpanCoder` targets `.NET 10.0` with Avalonia 11.1 (`SkiaSharp` rendering) across Windows (ConPTY + DPAPI), Linux, and macOS (`/usr/bin/script` PTY + AES-256-GCM V3 AAD). Native AOT publishing is verified on `win-x64`, `linux-x64`, and `osx-arm64`.
 
-## Testing
+## Go Deeper
 
-Run the unit and Avalonia Headless UI test suites (`SpanCoder.Tests`):
+- [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — build the solution, open a workspace, and use split panes, terminal, and `F1` Help
+- [User Manual](docs/manual.md) — editor workflows, shortcuts, workspace, LSP/DAP, terminal, Git, and settings
+- [AI Agent & Extensions Guide](docs/manual/ai-and-extensions.md) — AI tool calls, API key encryption, Ollama ghost text, and `plugin.json` plugins
+- [Remote Host, CRDT Collaboration & Hardware Guide](docs/manual/remote-collab-and-hardware.md) — remote engine flags, CRDT server, Serial REPL, UF2 flashing, and GDB DAP
+- [Architecture](docs/architecture.md) and [Changelog](CHANGELOG.md) — process boundaries, `PieceTable`, Native AOT setup, and release history (`v1.0.2`–`v1.1.12`)
 
-```bash
-dotnet test src/SpanCoder.Tests/SpanCoder.Tests.csproj -c Release
-```
+## Part of the Glacier Ecosystem
 
-For real, non-headless OS desktop UI testing (driving actual window launches, mouse clicks/drags, keystrokes, responsiveness checks, and screenshots), see `tools/SpanCoder.LiveUiRunner/`:
-- **Windows (`SpanCoder.LiveUiRunner.csproj`)**: 56-scenario UIA3 + Win32 `SendInput` runner (`net10.0-windows`).
-- **Linux (`run_linux_live_ui_tests.py`)**: 32-scenario Mutter + Xwayland (`libX11` / `libXtst`) runner.
+`Glacier.SpanCoder` applies zero-allocation buffer design and Native AOT discipline across the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem):
 
-## Documentation
+- [Glacier.Studio](https://github.com/ian-cowley/Glacier.Studio) — sibling Photino.Blazor desktop AI IDE and cluster cockpit
+- [Glacier.Notebook](https://github.com/ian-cowley/Glacier.Notebook) — interactive Roslyn C# + SQL + `Polaris` notebook IDE
+- [Glacier.Remote](https://github.com/ian-cowley/Glacier.Remote) — zero-allocation Avalonia P2P LAN remote workstation client
+- [Glacier.Desktop](https://github.com/ian-cowley/Glacier.Desktop) — retained-mode GPU desktop UI and virtualized grid engine
 
-- [User Manual](docs/manual.md) — Core editor workflows, shortcuts, workspace, LSP/DAP, terminal, Git, and settings
-- [AI Agent & Extensions Guide](docs/manual/ai-and-extensions.md) — AI tool calls, API key encryption, Ollama ghost text, and `plugin.json` extensions
-- [Remote Host, CRDT Collaboration & Hardware Guide](docs/manual/remote-collab-and-hardware.md) — Remote engine CLI flags, collaboration server, Serial REPL, UF2 flashing, and GDB DAP
-- [Architecture](docs/architecture.md) — Process boundaries, thread-safe `PieceTable`, atomic save, out-of-process PTY, Native AOT trim setup, and `DpapiHelper` V3 AAD
-- [Changelog](CHANGELOG.md) — Release history (`v1.0.2` through `v1.1.12`)
+## Credits & Support
 
-## License & Credits
+Created by **Ian Cowley** — **[Glacier Software](https://glaciersoftware.dev/)** · MIT License ([LICENSE](LICENSE))  
+Developed with Antigravity (Google DeepMind) and Claude.
 
-Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Ian Cowley.
-
-Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
+- **Website & Docs:** [glaciersoftware.dev](https://glaciersoftware.dev/)
+- **All Repositories:** [github.com/ian-cowley](https://github.com/ian-cowley)
+- **GitHub Sponsors:** [github.com/sponsors/ian-cowley](https://github.com/sponsors/ian-cowley)
+- **Buy Me a Coffee:** [buymeacoffee.com/glaciersoftware](https://buymeacoffee.com/glaciersoftware)

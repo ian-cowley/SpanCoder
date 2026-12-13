@@ -11,7 +11,7 @@ We actively provide security patches for the following versions:
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability, please do **not** open a public issue. Instead, report it privately to ensure we can coordinate a fix before disclosure:
+If you discover a security vulnerability, please do **not** open a public issue. Instead, report it privately so we can coordinate a fix before disclosure:
 
 1. Send an email to **spuri@spuri.net**.
 2. Include a detailed description of the vulnerability, a proof of concept, and the impact of the exploit.

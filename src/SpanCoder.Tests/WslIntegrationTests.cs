@@ -117,10 +117,14 @@ namespace SpanCoder.Tests
 
             // 1. Publish SpanCoder.Engine for Linux
             string projectPath = Path.Combine(rootDir, "src", "SpanCoder.Engine", "SpanCoder.Engine.csproj");
+            string localNugetCache = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".nuget",
+                "packages");
             var publishPsi = new ProcessStartInfo
             {
                 FileName = "dotnet",
-                Arguments = $"publish \"{projectPath}\" -r linux-x64 -c Debug --self-contained -o \"{publishDir}\" -p:PublishAot=false",
+                Arguments = $"publish \"{projectPath}\" -r linux-x64 -c Debug --self-contained -o \"{publishDir}\" -p:PublishAot=false -p:NuGetAudit=false -p:RuntimeFrameworkVersion=10.0.15 --source \"{localNugetCache}\"",
                 RedirectStandardError = true,
                 RedirectStandardOutput = true,
                 UseShellExecute = false,
@@ -129,8 +133,13 @@ namespace SpanCoder.Tests
             using (var publishProc = Process.Start(publishPsi))
             {
                 Assert.NotNull(publishProc);
-                await publishProc.WaitForExitAsync();
-                Assert.Equal(0, publishProc.ExitCode);
+                Task<string> stdoutTask = publishProc.StandardOutput.ReadToEndAsync();
+                Task<string> stderrTask = publishProc.StandardError.ReadToEndAsync();
+                using var publishCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+                await publishProc.WaitForExitAsync(publishCts.Token);
+                string stdout = await stdoutTask;
+                string stderr = await stderrTask;
+                Assert.True(publishProc.ExitCode == 0, $"dotnet publish failed ({publishProc.ExitCode}): {stderr}\n{stdout}");
             }
 
             // WSL paths

@@ -103,6 +103,7 @@ namespace SpanCoder.Tests
                 // 1. Unauthenticated WebSocket upgrade must fail with 401 -> WebSocketException
                 using (var unauthWs = new ClientWebSocket())
                 {
+                    unauthWs.Options.Proxy = null;
                     await Assert.ThrowsAsync<WebSocketException>(async () =>
                         await unauthWs.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/"), CancellationToken.None));
                 }
@@ -110,6 +111,7 @@ namespace SpanCoder.Tests
                 // 2. Wrong Bearer token must also fail with 401
                 using (var badAuthWs = new ClientWebSocket())
                 {
+                    badAuthWs.Options.Proxy = null;
                     badAuthWs.Options.SetRequestHeader("Authorization", "Bearer wrong-token");
                     await Assert.ThrowsAsync<WebSocketException>(async () =>
                         await badAuthWs.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/"), CancellationToken.None));
@@ -118,6 +120,8 @@ namespace SpanCoder.Tests
                 // 3. Authenticated sender + peer, send multi-frame fragmented message
                 using var senderWs = new ClientWebSocket();
                 using var peerWs = new ClientWebSocket();
+                senderWs.Options.Proxy = null;
+                peerWs.Options.Proxy = null;
                 senderWs.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
                 peerWs.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
 
@@ -1056,6 +1060,8 @@ namespace SharedNs
             {
                 using var ws1 = new ClientWebSocket();
                 using var ws2 = new ClientWebSocket();
+                ws1.Options.Proxy = null;
+                ws2.Options.Proxy = null;
                 ws1.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
                 ws2.Options.SetRequestHeader("Authorization", $"Bearer {server.AuthToken}");
                 await ws1.ConnectAsync(new Uri($"ws://127.0.0.1:{port}/"), CancellationToken.None);

@@ -52,6 +52,12 @@ namespace SpanCoder.Shell
             Disconnect();
 
             var ws = new ClientWebSocket();
+            if (ipAddress.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                ipAddress.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                ipAddress.Equals("::1", StringComparison.OrdinalIgnoreCase))
+            {
+                ws.Options.Proxy = null;
+            }
             if (!string.IsNullOrWhiteSpace(authToken))
             {
                 ws.Options.SetRequestHeader("Authorization", $"Bearer {authToken}");

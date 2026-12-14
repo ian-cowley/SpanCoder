@@ -12,6 +12,9 @@
     <Version>1.1.4</Version>
     <Authors>SpanCoder Team</Authors>
     <Description>Contracts and serialization library for SpanCoder IDE extensions.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/ian-cowley/SpanCoder</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 
   <ItemGroup>

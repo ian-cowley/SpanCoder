@@ -107,19 +107,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows Build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: win-x64-build
           path: ./
 
       - name: Download Linux Build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-x64-build
           path: ./
 
       - name: Download macOS Build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: osx-arm64-build
           path: ./

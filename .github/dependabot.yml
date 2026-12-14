@@ -25,4 +25,4 @@ updates:
           - "Microsoft.Extensions.*"
     ignore:
       - dependency-name: "Avalonia*"
-        update-types: ["version-update:semver-major"]
+        versions: [">= 11.2.0"]

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.14 (2026-12-15)
+
+- **Dependency Alignment:** Aligned `Glacier.Desktop` and `Glacier.Graphics` package dependencies to `2.0.0`.
+
 ## v1.1.12
 
 - **CLR-Safe Out-of-Process Unix PTY (`PtyHost`):** Removed unsafe in-process `forkpty`/`execvp`/`poll`/`kill` P/Invokes and native memory allocations on Unix in `SpanCoder.Shell/PtyHost.cs`, replacing them with out-of-process `System.Diagnostics.Process` wrapping `/usr/bin/script` via `ArgumentList`, safe POSIX shell quoting (`FormatPosixShellCommand`), and `Kill(entireProcessTree: true)` teardown — eliminating the Linux CLR crash (`FailFast` / `SIGSEGV`) while keeping Windows ConPTY untouched.

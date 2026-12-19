@@ -48,9 +48,25 @@ namespace SpanCoder.Shell
         }
 
 
+        private const int MaxIpcMessageBytes = 16 * 1024 * 1024;
+
         private void OnEngineMessage(byte[] rawPayload)
         {
             if (!BinaryMessageSerializer.TryParseHeader(rawPayload, out var header)) return;
+            if (header.Length < BinaryMessageSerializer.HeaderSize ||
+                header.Length > rawPayload.Length ||
+                header.Length > MaxIpcMessageBytes)
+            {
+                SpanCoderDiagnostics.LogWarning($"[ShellWindow] Rejected invalid IPC frame length: {header.Length} (raw={rawPayload.Length})");
+                return;
+            }
+
+            if (header.Type == MessageTypes.EngineError)
+            {
+                string engineError = BinaryMessageSerializer.ParseStringPayload(rawPayload.AsSpan(0, header.Length));
+                Dispatcher.UIThread.Post(() => { if (!_isWindowClosed) UpdateStatus(engineError); });
+                return;
+            }
 
             byte[] payload = new byte[header.Length];
             Array.Copy(rawPayload, 0, payload, 0, header.Length);

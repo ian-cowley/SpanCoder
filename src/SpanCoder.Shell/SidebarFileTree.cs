@@ -798,20 +798,18 @@ namespace SpanCoder.Shell
             if (result == null) return;
 
             string solutionDir = Path.GetDirectoryName(solutionPath) ?? "";
-            string projectDir = "";
-            if (!string.IsNullOrEmpty(targetFolder))
-            {
-                string folderPart = targetFolder.Trim('/');
-                projectDir = Path.Combine(solutionDir, folderPart, result.Value.Name);
-            }
-            else
-            {
-                projectDir = Path.Combine(solutionDir, result.Value.Name);
-            }
-
             if (!IsSafeProjectIdentifier(result.Value.Template) || !IsSafeProjectIdentifier(result.Value.Name))
             {
                 UpdateStatus("Invalid project template or name.");
+                return;
+            }
+
+            string relTarget = string.IsNullOrEmpty(targetFolder)
+                ? result.Value.Name
+                : Path.Combine(targetFolder.Trim('/', '\\'), result.Value.Name);
+            if (!TryResolveContainedPath(solutionDir, relTarget, out string projectDir))
+            {
+                UpdateStatus("Invalid project target path.");
                 return;
             }
 
@@ -1176,9 +1174,9 @@ namespace SpanCoder.Shell
             return menu;
         }
 
-        private static bool IsSafeProjectIdentifier(string? value)
+        internal static bool IsSafeProjectIdentifier(string? value)
         {
-            if (string.IsNullOrWhiteSpace(value) || value.StartsWith('-'))
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith('-') || value is "." or ".." || value.Contains(".."))
                 return false;
 
             foreach (char c in value)
@@ -1187,6 +1185,35 @@ namespace SpanCoder.Shell
                     return false;
             }
             return true;
+        }
+
+        internal static bool TryResolveContainedPath(string baseDir, string userPath, out string fullPath)
+            => PathSafety.TryResolveContained(baseDir, userPath, out fullPath);
+
+        internal static bool IsValidCSharpIdentifier(string identifier)
+        {
+            if (string.IsNullOrEmpty(identifier)) return false;
+            if (!(char.IsLetter(identifier[0]) || identifier[0] == '_')) return false;
+            for (int i = 1; i < identifier.Length; i++)
+            {
+                if (!(char.IsLetterOrDigit(identifier[i]) || identifier[i] == '_')) return false;
+            }
+            return true;
+        }
+
+        internal static string SanitizeCSharpNamespace(string ns)
+        {
+            if (string.IsNullOrWhiteSpace(ns)) return "App";
+            var parts = ns.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var validParts = new List<string>(parts.Length);
+            foreach (var p in parts)
+            {
+                string cleaned = System.Text.RegularExpressions.Regex.Replace(p, @"[^A-Za-z0-9_]", "_");
+                if (cleaned.Length == 0) continue;
+                if (char.IsDigit(cleaned[0])) cleaned = "_" + cleaned;
+                validParts.Add(cleaned);
+            }
+            return validParts.Count > 0 ? string.Join('.', validParts) : "App";
         }
 
         private async Task HandleBuildProject(string projectPath, string extraArgs)
@@ -1327,7 +1354,11 @@ namespace SpanCoder.Shell
 
             try
             {
-                string filePath = Path.Combine(parentDir, fileName);
+                if (!TryResolveContainedPath(parentDir, fileName, out string filePath))
+                {
+                    UpdateStatus("Invalid item path (must stay inside project folder).");
+                    return;
+                }
                 if (!File.Exists(filePath))
                 {
                     AtomicFileWriter.WriteAllText(filePath, "");
@@ -1379,7 +1410,11 @@ namespace SpanCoder.Shell
 
             try
             {
-                string folderPath = Path.Combine(parentDir, folderName);
+                if (!TryResolveContainedPath(parentDir, folderName, out string folderPath))
+                {
+                    UpdateStatus("Invalid folder path (must stay inside project folder).");
+                    return;
+                }
                 if (!Directory.Exists(folderPath))
                 {
                     Directory.CreateDirectory(folderPath);
@@ -1406,10 +1441,20 @@ namespace SpanCoder.Shell
                 className = className.Substring(0, className.Length - 3);
             }
 
+            if (!IsValidCSharpIdentifier(className))
+            {
+                UpdateStatus("Invalid C# class identifier.");
+                return;
+            }
+
             try
             {
-                string filePath = Path.Combine(parentDir, className + ".cs");
-                string ns = GetNamespaceForFolder(projectPath, parentDir);
+                if (!TryResolveContainedPath(parentDir, className + ".cs", out string filePath))
+                {
+                    UpdateStatus("Invalid class file path.");
+                    return;
+                }
+                string ns = SanitizeCSharpNamespace(GetNamespaceForFolder(projectPath, parentDir));
 
                 string content = $@"using System;
 using System.Collections.Generic;

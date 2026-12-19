@@ -68,7 +68,9 @@ namespace SpanCoder.Tests
             Assert.Contains("No active document", fallback);
 
             string html = "<html><body><h1>Hello</h1></body></html>";
-            Assert.Equal(html, SpanCoder.Extensions.HtmlPreview.Program.GetPreviewContent(html));
+            string preview = SpanCoder.Extensions.HtmlPreview.Program.GetPreviewContent(html);
+            Assert.Contains("Content-Security-Policy", preview, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(html, preview, StringComparison.Ordinal);
         }
 
         [Fact]
@@ -126,7 +128,8 @@ namespace SpanCoder.Tests
             Assert.Equal(MessageTypes.UpdateExtensionPanel, updateHeader.Type);
             BinaryMessageSerializer.ParseUpdateExtensionPanel(updateFrame, out string panelId, out string content);
             Assert.Equal("html-preview-panel", panelId);
-            Assert.Equal(html, content);
+            Assert.Contains("Content-Security-Policy", content, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(html, content, StringComparison.Ordinal);
 
             // 3. Send ExecuteExtensionCommandWithContext for empty content -> fallback HTML
             byte[] emptyCmdBuf = new byte[BinaryMessageSerializer.HeaderSize + 12 + (cmd.Length + file.Length) * 2];
@@ -367,18 +370,18 @@ namespace SpanCoder.Tests
         }
 
         [Fact]
-        public void Prettier_BuildProcessStartInfo_AvoidsCmdExeAndPreservesMetacharacters()
+        public void Prettier_BuildProcessStartInfo_AvoidsCmdExeAndBatchWrappers()
         {
             const string dangerousPath = "src/dir&calc|echo^%PATH%/sample.js";
             ProcessStartInfo psi = SpanCoder.Extensions.Prettier.Program.BuildPrettierProcessStartInfo(dangerousPath);
 
             Assert.False(psi.UseShellExecute);
-            Assert.NotEqual("cmd.exe", Path.GetFileName(psi.FileName), StringComparer.OrdinalIgnoreCase);
-            Assert.Equal(OperatingSystem.IsWindows() ? "npx.cmd" : "npx", psi.FileName);
-            Assert.Equal(3, psi.ArgumentList.Count);
-            Assert.Equal("prettier", psi.ArgumentList[0]);
-            Assert.Equal("--stdin-filepath", psi.ArgumentList[1]);
-            Assert.Equal(dangerousPath, psi.ArgumentList[2]);
+            string exe = Path.GetFileName(psi.FileName);
+            Assert.NotEqual("cmd.exe", exe, StringComparer.OrdinalIgnoreCase);
+            Assert.False(exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase), $"Must not invoke batch wrapper '{exe}' (BatBadBut risk).");
+            Assert.False(exe.EndsWith(".bat", StringComparison.OrdinalIgnoreCase), $"Must not invoke batch wrapper '{exe}' (BatBadBut risk).");
+            Assert.Contains("--stdin-filepath", psi.ArgumentList);
+            Assert.Contains(dangerousPath, psi.ArgumentList);
         }
 
         [Fact]

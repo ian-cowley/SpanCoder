@@ -55,6 +55,7 @@ namespace SpanCoder.Contracts
         public const byte AuthHandshake = 47;
         public const byte LoadFileResponse = 48;
         public const byte CloseDocument = 49;
+        public const byte EngineError = 50;
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

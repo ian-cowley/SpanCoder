@@ -803,6 +803,22 @@ namespace SpanCoder.Engine
             }
         }
 
+        internal const int MaxContentLengthBytes = 16 * 1024 * 1024;
+
+        internal static bool TryParseContentLength(string header, out int contentLength)
+        {
+            contentLength = 0;
+            if (!header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string value = header.Substring("Content-Length:".Length).Trim();
+            if (!int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed))
+                return false;
+            if (parsed <= 0 || parsed > MaxContentLengthBytes)
+                return false;
+            contentLength = parsed;
+            return true;
+        }
+
         private void ReadLoop(Stream stream)
         {
             byte[] headerLineBuffer = new byte[1024];
@@ -820,7 +836,11 @@ namespace SpanCoder.Engine
                     string header = Encoding.ASCII.GetString(headerLineBuffer, 0, lineLen);
                     if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     {
-                        int contentLength = int.Parse(header.Substring("Content-Length:".Length).Trim());
+                        if (!TryParseContentLength(header, out int contentLength))
+                        {
+                            SpanCoderDiagnostics.LogWarning($"[LspClient] Rejected invalid or oversized Content-Length header: '{header.Trim()}'");
+                            break;
+                        }
 
                         while (true)
                         {

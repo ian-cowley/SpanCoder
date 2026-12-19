@@ -242,7 +242,7 @@ namespace SpanCoder.Shell
                         Bullets: new[]
                         {
                             "Toggle Zen Mode (Ctrl+K, Z) hides Menu Bar, Toolbar, Activity Bar, Sidebar, Bottom Panel, and Status Bar together; pressing the chord again restores them.",
-                            "Individual toggles let you keep just the pieces you need: Ctrl+Alt+M (Menu), Ctrl+Alt+T (Toolbar), Ctrl+B (Sidebar), Ctrl+J (Bottom Panel), Ctrl+Alt+S (Status Bar)."
+                            "Individual toggles let you keep only the pieces you need: Ctrl+Alt+M (Menu), Ctrl+Alt+T (Toolbar), Ctrl+B (Sidebar), Ctrl+J (Bottom Panel), Ctrl+Alt+S (Status Bar)."
                         }
                     )
                 },
@@ -644,14 +644,14 @@ namespace SpanCoder.Shell
                         Body: "SpanCoder keeps typing latency near zero by delegating semantic analysis, completions, and diagnostics to SpanCoder.Engine over IPC.",
                         Bullets: new[]
                         {
-                            "C# / .NET files leverage Roslyn analysis when a workspace or solution is loaded.",
+                            "C# / .NET files use Roslyn analysis when a workspace or solution is loaded.",
                             "Diagnostics render inline beneath offending spans and summarize cleanly in the Status Bar and Output log.",
                             "Autocomplete triggers on member access (.) or typing identifiers so you can accept suggestions with Enter or Tab."
                         },
-                        Tip: "Closing SpanCoder automatically terminates its owned SpanCoder.Engine child process so no background analyzer processes linger."
+                        Tip: "Closing SpanCoder automatically stops its owned SpanCoder.Engine child process so no background analyzer processes linger."
                     ),
                     new HelpSection(
-                        Heading: "Ghost Text & Formatting Synergy",
+                        Heading: "Ghost Text & Formatting Workflow",
                         Body: "Combine structural LSP completions with AI ghost-text suggestions and Alt+Shift+F formatting for clean, consistent code."
                     )
                 },

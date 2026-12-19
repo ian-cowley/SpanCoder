@@ -15,20 +15,6 @@ namespace SpanCoder.Shell
 
         static KeybindingsManager()
         {
-            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SPANCODER_KEYBINDINGS_PATH")))
-            {
-                try
-                {
-                    if (File.Exists(KeybindingsFilePath))
-                    {
-                        File.Delete(KeybindingsFilePath);
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[KeybindingsManager] Failed deleting custom keybindings file '{KeybindingsFilePath}': {ex.Message}");
-                }
-            }
             Load();
         }
 

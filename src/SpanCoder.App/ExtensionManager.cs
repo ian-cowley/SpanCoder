@@ -201,8 +201,8 @@ namespace SpanCoder.App
                         if (root.TryGetProperty("entryPoint", out var entryPointEl))
                         {
                             string entryPoint = entryPointEl.GetString() ?? "";
-                            string fullPath = Path.Combine(dir, entryPoint);
-                            if (CanLaunchEntryPoint(fullPath))
+                            if (TryResolveContainedEntryPoint(dir, entryPoint, out string fullPath) &&
+                                CanLaunchEntryPoint(fullPath))
                             {
                                 LaunchPlugin(extensionId, fullPath, port);
                             }
@@ -214,6 +214,21 @@ namespace SpanCoder.App
                     }
                 }
             }
+        }
+
+        public static bool TryResolveContainedEntryPoint(string pluginDir, string entryPoint, out string resolvedPath)
+        {
+            resolvedPath = "";
+            if (string.IsNullOrWhiteSpace(pluginDir) || string.IsNullOrWhiteSpace(entryPoint))
+                return false;
+
+            if (!PathSafety.TryResolveContained(pluginDir, entryPoint, out resolvedPath))
+            {
+                SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Rejected unsafe plugin entryPoint '{entryPoint}'.");
+                resolvedPath = "";
+                return false;
+            }
+            return true;
         }
 
         private void LaunchPlugin(string extensionId, string path, int port)
@@ -245,7 +260,7 @@ namespace SpanCoder.App
                 {
                     try
                     {
-                        if (!oldProc.HasExited) oldProc.Kill();
+                        if (!oldProc.HasExited) oldProc.Kill(entireProcessTree: true);
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
                     {
@@ -271,8 +286,8 @@ namespace SpanCoder.App
                     if (root.TryGetProperty("entryPoint", out var entryPointEl))
                     {
                         string entryPoint = entryPointEl.GetString() ?? "";
-                        string fullPath = Path.Combine(pluginDir, entryPoint);
-                        if (CanLaunchEntryPoint(fullPath))
+                        if (TryResolveContainedEntryPoint(pluginDir, entryPoint, out string fullPath) &&
+                            CanLaunchEntryPoint(fullPath))
                         {
                             LaunchPlugin(extensionId, fullPath, Port);
                         }
@@ -307,7 +322,7 @@ namespace SpanCoder.App
                 {
                     if (!proc.HasExited)
                     {
-                        proc.Kill();
+                        proc.Kill(entireProcessTree: true);
                     }
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
@@ -363,9 +378,9 @@ namespace SpanCoder.App
 
                 byte[] headerBuffer = new byte[BinaryMessageSerializer.HeaderSize];
                 
-                // 1. Read first message (MUST be RegisterExtension)
+                // 1. Read first message (MUST be RegisterExtension, strictly bounded pre-auth)
                 int readBytes = await ReadExactlyAsync(stream, headerBuffer, 0, headerBuffer.Length, linkedCts.Token);
-                if (readBytes <= 0) return;
+                if (readBytes == 0) return;
 
                 if (!BinaryMessageSerializer.TryParseHeader(headerBuffer, out var header) || header.Type != MessageTypes.RegisterExtension)
                 {
@@ -373,10 +388,11 @@ namespace SpanCoder.App
                     return;
                 }
 
+                const int maxPreAuthFrameBytes = 256 * 1024;
                 const int maxExtensionMessageBytes = 64 * 1024 * 1024;
-                if (header.Length < BinaryMessageSerializer.HeaderSize || header.Length > maxExtensionMessageBytes)
+                if (header.Length < BinaryMessageSerializer.HeaderSize || header.Length > maxPreAuthFrameBytes)
                 {
-                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Rejected invalid registration frame length: {header.Length}");
+                    SpanCoderDiagnostics.LogWarning($"[ExtensionManager] Rejected invalid or oversized pre-auth registration frame length: {header.Length}");
                     return;
                 }
 
@@ -398,6 +414,11 @@ namespace SpanCoder.App
                     return;
                 }
 
+                // Close any previous socket registered under the same extension id
+                if (_activeExtensions.TryGetValue(manifest.Id, out var prevExt))
+                {
+                    try { prevExt.Client.Close(); } catch { }
+                }
                 registeredExtensionId = manifest.Id;
                 _activeExtensions[manifest.Id] = (client, stream, new object());
 
@@ -494,7 +515,11 @@ namespace SpanCoder.App
             while (totalRead < count)
             {
                 int read = await stream.ReadAsync(buffer.AsMemory(offset + totalRead, count - totalRead), token);
-                if (read <= 0) return totalRead;
+                if (read <= 0)
+                {
+                    if (totalRead == 0) return 0;
+                    throw new EndOfStreamException($"Unexpected EOF after {totalRead} of {count} bytes.");
+                }
                 totalRead += read;
             }
             return totalRead;
@@ -874,7 +899,7 @@ namespace SpanCoder.App
                     {
                         if (!proc.HasExited)
                         {
-                            proc.Kill();
+                            proc.Kill(entireProcessTree: true);
                         }
                     }
                     catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)

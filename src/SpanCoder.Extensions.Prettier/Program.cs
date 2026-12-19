@@ -146,19 +146,53 @@ namespace SpanCoder.Extensions.Prettier
 
         internal static ProcessStartInfo BuildPrettierProcessStartInfo(string filePath)
         {
+            string? resolvedPrettierScript = ResolvePrettierScriptPath(filePath);
             var psi = new ProcessStartInfo
             {
-                FileName = OperatingSystem.IsWindows() ? "npx.cmd" : "npx",
+                FileName = resolvedPrettierScript != null ? "node" : "npx",
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            psi.ArgumentList.Add("prettier");
+
+            if (resolvedPrettierScript != null)
+            {
+                psi.ArgumentList.Add(resolvedPrettierScript);
+            }
+            else
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    // Never invoke npx.cmd (implicit cmd.exe /c batch injection risk, CVE-2024-24576).
+                    // Require node + local prettier script on Windows.
+                    psi.FileName = "node";
+                    psi.ArgumentList.Add(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "node_modules", "prettier", "bin", "prettier.cjs"));
+                }
+                else
+                {
+                    psi.ArgumentList.Add("--no-install");
+                    psi.ArgumentList.Add("prettier");
+                }
+            }
             psi.ArgumentList.Add("--stdin-filepath");
             psi.ArgumentList.Add(filePath);
             return psi;
+        }
+
+        private static string? ResolvePrettierScriptPath(string filePath)
+        {
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            for (int depth = 0; depth < 8 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                string cjsCandidate = Path.Combine(dir, "node_modules", "prettier", "bin", "prettier.cjs");
+                if (File.Exists(cjsCandidate)) return cjsCandidate;
+                string legacyCandidate = Path.Combine(dir, "node_modules", "prettier", "bin-prettier.js");
+                if (File.Exists(legacyCandidate)) return legacyCandidate;
+                dir = Path.GetDirectoryName(dir);
+            }
+            return null;
         }
 
         private static async Task<string> FormatContentAsync(string filePath, string content)
@@ -166,24 +200,41 @@ namespace SpanCoder.Extensions.Prettier
             try
             {
                 var psi = BuildPrettierProcessStartInfo(filePath);
+                using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
                 using (var proc = Process.Start(psi))
                 {
                     if (proc != null)
                     {
-                        using (var writer = proc.StandardInput)
+                        Task writeTask = Task.Run(async () =>
                         {
-                            await writer.WriteAsync(content);
+                            try
+                            {
+                                using var writer = proc.StandardInput;
+                                await writer.WriteAsync(content.AsMemory(), timeoutCts.Token).ConfigureAwait(false);
+                                await writer.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
+                            }
+                            catch (IOException)
+                            {
+                                // Process exited early before reading all stdin.
+                            }
+                        }, timeoutCts.Token);
+
+                        var outputTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                        var errorTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+                        try
+                        {
+                            await Task.WhenAll(writeTask, outputTask, errorTask, proc.WaitForExitAsync(timeoutCts.Token)).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                            throw;
                         }
 
-                        var outputTask = proc.StandardOutput.ReadToEndAsync();
-                        var errorTask = proc.StandardError.ReadToEndAsync();
-                        await Task.WhenAll(outputTask, errorTask);
-
-                        await proc.WaitForExitAsync();
-
-                        string output = await outputTask;
-                        string error = await errorTask;
+                        string output = await outputTask.ConfigureAwait(false);
+                        string error = await errorTask.ConfigureAwait(false);
 
                         if (proc.ExitCode == 0 && !string.IsNullOrEmpty(output))
                         {

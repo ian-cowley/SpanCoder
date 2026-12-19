@@ -242,6 +242,19 @@ namespace SpanCoder.App
             else if (header.Type == MessageTypes.InsertText || header.Type == MessageTypes.DeleteText || header.Type == MessageTypes.BatchEditRequest)
             {
                 TrackOutgoingMessage(message);
+                message = RemapDocumentIdIfNeeded(message, header);
+            }
+            else if (header.Type == MessageTypes.SaveFile ||
+                     header.Type == MessageTypes.AutocompleteRequest ||
+                     header.Type == MessageTypes.HoverRequest ||
+                     header.Type == MessageTypes.GotoDefinitionRequest ||
+                     header.Type == MessageTypes.FindReferencesRequest ||
+                     header.Type == MessageTypes.RenameRequest ||
+                     header.Type == MessageTypes.DocumentSymbolsRequest ||
+                     header.Type == MessageTypes.FoldingRangeRequest ||
+                     header.Type == MessageTypes.FormatDocumentRequest)
+            {
+                message = RemapDocumentIdIfNeeded(message, header);
             }
             else if (header.Type == MessageTypes.CloseDocument)
             {
@@ -249,9 +262,7 @@ namespace SpanCoder.App
                 int targetDocId = _oldToNewIdMap.TryGetValue(origDocId, out int mappedId) ? mappedId : origDocId;
                 if (targetDocId != origDocId)
                 {
-                    byte[] mappedMsg = new byte[BinaryMessageSerializer.HeaderSize];
-                    BinaryMessageSerializer.WriteCloseDocument(mappedMsg, targetDocId);
-                    message = mappedMsg;
+                    message = RemapDocumentIdIfNeeded(message, header);
                 }
 
                 CleanupClosedDocumentMirror(origDocId, targetDocId);
@@ -711,11 +722,26 @@ namespace SpanCoder.App
             }
         }
 
+        private byte[] RemapDocumentIdIfNeeded(byte[] message, MessageHeader header)
+        {
+            if (header.DocumentId <= 0 ||
+                !_oldToNewIdMap.TryGetValue(header.DocumentId, out int mappedId) ||
+                mappedId == header.DocumentId ||
+                message.Length < BinaryMessageSerializer.HeaderSize)
+            {
+                return message;
+            }
+
+            byte[] remapped = (byte[])message.Clone();
+            BitConverter.TryWriteBytes(remapped.AsSpan(5, 4), mappedId);
+            return remapped;
+        }
+
         public void SimulateEngineCrash()
         {
             try
             {
-                _engineProcess?.Kill();
+                _engineProcess?.Kill(entireProcessTree: true);
             }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
             {

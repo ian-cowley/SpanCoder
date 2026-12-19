@@ -25,6 +25,34 @@ namespace SpanCoder.Engine
         private volatile bool _stopped;
         private DapClient? _dapClient;
         private readonly AiAgentCoordinator _aiCoordinator;
+        private string? _allowedWorkspaceRoot;
+
+        public string? AllowedWorkspaceRoot
+        {
+            get => _allowedWorkspaceRoot;
+            set
+            {
+                if (string.IsNullOrWhiteSpace(value))
+                {
+                    _allowedWorkspaceRoot = null;
+                    return;
+                }
+                _allowedWorkspaceRoot = Path.TrimEndingDirectorySeparator(PathSafety.ResolveCanonicalPath(value));
+                _aiCoordinator.SetWorkspaceRoot(_allowedWorkspaceRoot);
+            }
+        }
+
+        private bool IsPathAllowed(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || filePath.Contains('\0'))
+                return false;
+
+            string? root = _allowedWorkspaceRoot;
+            if (string.IsNullOrEmpty(root))
+                return true;
+
+            return PathSafety.IsPathInsideRoot(root, filePath);
+        }
 
         public ChannelWriter<byte[]> Input => _inputChannel.Writer;
 
@@ -241,9 +269,19 @@ namespace SpanCoder.Engine
             string filePath = filePathSpan.ToString();
             Log($"ProcessMessage LoadFile: filePath={filePath}");
 
-            int docId = _nextDocumentId++;
-            ReadOnlyMemory<char> initialText = ReadFileContent(filePath);
+            if (!IsPathAllowed(filePath))
+            {
+                SendEngineError(0, $"Access denied: path '{filePath}' is outside the allowed workspace root.");
+                return;
+            }
 
+            if (!TryReadFileContent(filePath, out ReadOnlyMemory<char> initialText, out string? readError))
+            {
+                SendEngineError(0, readError ?? $"Failed to read file '{filePath}'.");
+                return;
+            }
+
+            int docId = _nextDocumentId++;
             var doc = new Document(docId, initialText, filePath);
             _documents[docId] = doc;
             Log($"ProcessMessage LoadFile: Created Document docId={docId}, filePath={filePath}, length={initialText.Length}");
@@ -258,12 +296,27 @@ namespace SpanCoder.Engine
             EnqueueLspDidOpen(filePath, initialText.ToString());
         }
 
+        private void SendEngineError(int docId, string errorMessage)
+        {
+            SpanCoderDiagnostics.LogWarning($"[EngineHost] {errorMessage}");
+            byte[] buf = new byte[BinaryMessageSerializer.HeaderSize + 8 + errorMessage.Length * sizeof(char)];
+            int len = BinaryMessageSerializer.WriteStringPayload(buf, MessageTypes.EngineError, errorMessage);
+            byte[] trimmed = new byte[len];
+            Array.Copy(buf, 0, trimmed, 0, len);
+            MessageReceived?.Invoke(trimmed);
+        }
+
         private void HandleSaveFile(MessageHeader header)
         {
             int docId = header.DocumentId;
             Log($"ProcessMessage SaveFile: docId={docId}");
             if (_documents.TryGetValue(docId, out var doc))
             {
+                if (!IsPathAllowed(doc.FilePath))
+                {
+                    SendEngineError(docId, $"Access denied: cannot save '{doc.FilePath}' outside the allowed workspace root.");
+                    return;
+                }
                 try
                 {
                     string text = doc.GetFullText();
@@ -431,98 +484,77 @@ namespace SpanCoder.Engine
 
         internal static ReadOnlyMemory<char> ReadFileContent(string filePath)
         {
+            if (TryReadFileContent(filePath, out var content, out _))
+                return content;
+            return ReadOnlyMemory<char>.Empty;
+        }
+
+        internal static bool TryReadFileContent(string filePath, out ReadOnlyMemory<char> content, out string? error)
+        {
+            content = ReadOnlyMemory<char>.Empty;
+            error = null;
             if (!File.Exists(filePath))
-                return ReadOnlyMemory<char>.Empty;
+            {
+                if (Directory.Exists(filePath))
+                {
+                    error = $"Error reading file '{filePath}': path is a directory.";
+                    return false;
+                }
+                return true;
+            }
 
             try
             {
-                using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan);
-                long fileLength = RandomAccess.GetLength(handle);
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 65536, FileOptions.SequentialScan);
+                long fileLength = fs.Length;
                 if (fileLength == 0)
-                    return ReadOnlyMemory<char>.Empty;
+                    return true;
                 if (fileLength > int.MaxValue)
                     throw new IOException("File too large");
 
-                const int chunkSize = 65536;
-                byte[] rentedChunk = ArrayPool<byte>.Shared.Rent(chunkSize);
-                try
+                // Detect BOM for UTF-16 LE / BE / UTF-32 / UTF-8 in a single streaming pass (eliminates two-pass TOCTOU).
+                Span<byte> bom = stackalloc byte[4];
+                int bomRead = fs.Read(bom);
+                Encoding encoding = Encoding.UTF8;
+                int bomBytes = 0;
+
+                if (bomRead >= 4 && bom[0] == 0x00 && bom[1] == 0x00 && bom[2] == 0xFE && bom[3] == 0xFF)
                 {
-                    Decoder countDecoder = Encoding.UTF8.GetDecoder();
-                    long offset = 0;
-                    int totalChars = 0;
-                    bool checkedBom = false;
-
-                    while (offset < fileLength)
-                    {
-                        int toRead = (int)Math.Min(chunkSize, fileLength - offset);
-                        int read = RandomAccess.Read(handle, rentedChunk.AsSpan(0, toRead), offset);
-                        if (read <= 0) break;
-
-                        int startIdx = 0;
-                        if (!checkedBom)
-                        {
-                            checkedBom = true;
-                            if (read >= 3 && rentedChunk[0] == 0xEF && rentedChunk[1] == 0xBB && rentedChunk[2] == 0xBF)
-                            {
-                                startIdx = 3;
-                            }
-                        }
-
-                        bool isLast = offset + read >= fileLength;
-                        if (read > startIdx)
-                        {
-                            totalChars += countDecoder.GetCharCount(rentedChunk.AsSpan(startIdx, read - startIdx), flush: isLast);
-                        }
-                        offset += read;
-                    }
-
-                    if (totalChars == 0)
-                        return ReadOnlyMemory<char>.Empty;
-
-                    char[] result = new char[totalChars];
-                    Decoder decodeDecoder = Encoding.UTF8.GetDecoder();
-                    offset = 0;
-                    int charPos = 0;
-                    checkedBom = false;
-
-                    while (offset < fileLength)
-                    {
-                        int toRead = (int)Math.Min(chunkSize, fileLength - offset);
-                        int read = RandomAccess.Read(handle, rentedChunk.AsSpan(0, toRead), offset);
-                        if (read <= 0) break;
-
-                        int startIdx = 0;
-                        if (!checkedBom)
-                        {
-                            checkedBom = true;
-                            if (read >= 3 && rentedChunk[0] == 0xEF && rentedChunk[1] == 0xBB && rentedChunk[2] == 0xBF)
-                            {
-                                startIdx = 3;
-                            }
-                        }
-
-                        bool isLast = offset + read >= fileLength;
-                        if (read > startIdx)
-                        {
-                            charPos += decodeDecoder.GetChars(
-                                rentedChunk.AsSpan(startIdx, read - startIdx),
-                                result.AsSpan(charPos),
-                                flush: isLast);
-                        }
-                        offset += read;
-                    }
-
-                    return new ReadOnlyMemory<char>(result, 0, charPos);
+                    encoding = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+                    bomBytes = 4;
                 }
-                finally
+                else if (bomRead >= 4 && bom[0] == 0xFF && bom[1] == 0xFE && bom[2] == 0x00 && bom[3] == 0x00)
                 {
-                    ArrayPool<byte>.Shared.Return(rentedChunk);
+                    encoding = new UTF32Encoding(bigEndian: false, byteOrderMark: true);
+                    bomBytes = 4;
                 }
+                else if (bomRead >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF)
+                {
+                    encoding = Encoding.UTF8;
+                    bomBytes = 3;
+                }
+                else if (bomRead >= 2 && bom[0] == 0xFF && bom[1] == 0xFE)
+                {
+                    encoding = Encoding.Unicode;
+                    bomBytes = 2;
+                }
+                else if (bomRead >= 2 && bom[0] == 0xFE && bom[1] == 0xFF)
+                {
+                    encoding = Encoding.BigEndianUnicode;
+                    bomBytes = 2;
+                }
+
+                fs.Position = bomBytes;
+                using var reader = new StreamReader(fs, encoding, detectEncodingFromByteOrderMarks: false, bufferSize: 65536, leaveOpen: true);
+                string text = reader.ReadToEnd();
+                content = text.AsMemory();
+                return true;
             }
             catch (Exception ex)
             {
-                SpanCoderDiagnostics.LogError($"[EngineHost] Error reading file {filePath}: {ex.Message}");
-                return ReadOnlyMemory<char>.Empty;
+                error = $"Error reading file '{filePath}': {ex.Message}";
+                SpanCoderDiagnostics.LogError($"[EngineHost] {error}");
+                return false;
             }
         }
     }

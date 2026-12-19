@@ -38,7 +38,7 @@ public sealed class SpanCoderWave1SecurityTests : IDisposable
         Assert.False(ExtensionManager.TryResolveContainedEntryPoint(pluginDir, Path.Combine(_outsideDir, "evil.exe"), out _));
         Assert.False(ExtensionManager.TryResolveContainedEntryPoint(pluginDir, "a\0b.dll", out _));
         Assert.True(ExtensionManager.TryResolveContainedEntryPoint(pluginDir, "plugin.dll", out string resolved));
-        Assert.StartsWith(Path.GetFullPath(pluginDir), resolved, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith(SpanCoder.Contracts.PathSafety.ResolveCanonicalPath(pluginDir), resolved, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -95,7 +95,7 @@ public sealed class SpanCoderWave1SecurityTests : IDisposable
         Assert.False(SidebarFileTree.TryResolveContainedPath(_tempDir, "../escape.cs", out _));
         Assert.False(SidebarFileTree.TryResolveContainedPath(_tempDir, _outsideDir, out _));
         Assert.True(SidebarFileTree.TryResolveContainedPath(_tempDir, "src/Program.cs", out string safe));
-        Assert.StartsWith(Path.GetFullPath(_tempDir), safe, StringComparison.OrdinalIgnoreCase);
+        Assert.StartsWith(SpanCoder.Contracts.PathSafety.ResolveCanonicalPath(_tempDir), safe, StringComparison.OrdinalIgnoreCase);
 
         Assert.False(SidebarFileTree.IsValidCSharpIdentifier("123Bad"));
         Assert.False(SidebarFileTree.IsValidCSharpIdentifier("Foo { }"));

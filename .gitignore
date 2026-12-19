@@ -41,3 +41,8 @@ appsettings*.json
 !appsettings.template.json
 *.env*
 .env*
+*.pfx
+*.pem
+*.key
+secrets.json
+secrets.enc.json

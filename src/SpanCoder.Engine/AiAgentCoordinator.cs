@@ -187,15 +187,16 @@ namespace SpanCoder.Engine
 
                             SpanCoderDiagnostics.LogInformation($"[AiAgent] Executing tool '{toolName}' with arguments: {args}");
 
-                            // Run tool
+                            // Run tool (require approval for commands, file writes, and builds when not in YoloMode)
                             string toolOutput;
-                            if (toolName == "execute_terminal_command" && !request.YoloMode)
+                            bool requiresApproval = toolName is "execute_terminal_command" or "write_file" or "edit_file_replace" or "run_build_and_test";
+                            if (requiresApproval && !request.YoloMode)
                             {
                                 var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                                 _pendingApprovals[toolCall.Id] = tcs;
                                 using var cancelReg = token.Register(() => tcs.TrySetCanceled(token));
 
-                                SendToolProgress(toolCall.Id, toolName, "pending_approval", $"Command requires approval: {args}");
+                                SendToolProgress(toolCall.Id, toolName, "pending_approval", $"Tool '{toolName}' requires approval: {args}");
 
                                 bool approved = false;
                                 try
@@ -383,6 +384,8 @@ namespace SpanCoder.Engine
             };
             SendResponsePacket(MessageTypes.AiToolExecutionEvent, ev);
         }
+
+        public void SetWorkspaceRoot(string workspaceRoot) => _toolsRegistry.SetWorkspaceRoot(workspaceRoot);
 
         private void SendResponsePacket<T>(byte type, T payload)
         {

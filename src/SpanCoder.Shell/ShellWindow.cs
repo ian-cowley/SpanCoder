@@ -521,6 +521,7 @@ namespace SpanCoder.Shell
 
             if (dialog.Result == SaveChangesDialog.DialogResult.Save)
             {
+                var failedPaths = new List<string>();
                 foreach (var doc in dirtyDocs)
                 {
                     try
@@ -542,9 +543,17 @@ namespace SpanCoder.Shell
                     }
                     catch (Exception ex)
                     {
+                        failedPaths.Add(doc.FilePath);
                         SpanCoderDiagnostics.LogError($"[Shell] Error saving {doc.FilePath} on window close: {ex.Message}");
                     }
                 }
+
+                if (failedPaths.Count > 0)
+                {
+                    UpdateStatus($"Close aborted: failed to save {string.Join(", ", failedPaths)}");
+                    return;
+                }
+
                 _bypassClosingCheck = true;
                 Close();
             }

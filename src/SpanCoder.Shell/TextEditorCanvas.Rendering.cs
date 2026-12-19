@@ -804,7 +804,7 @@ namespace SpanCoder.Shell
                             if (endX > startX)
                             {
                                 double y = (v * LineHeight) - ScrollY;
-                                Color c = Color.Parse(remote.ColorHex);
+                                Color c = Color.TryParse(remote.ColorHex, out Color parsedRemoteColor) ? parsedRemoteColor : Color.FromRgb(0x22, 0xD3, 0xEE);
                                 context.FillRectangle(new SolidColorBrush(Color.FromArgb(40, c.R, c.G, c.B)), new Rect(startX, y, endX - startX, LineHeight));
                             }
                         }
@@ -1031,7 +1031,7 @@ namespace SpanCoder.Shell
                     double caretX = gutterWidth + 10 + (remote.Character * CharWidth) - ScrollX;
                     double caretY = (remoteVisibleIndex * LineHeight) - ScrollY;
 
-                    Color c = Color.Parse(remote.ColorHex);
+                    Color c = Color.TryParse(remote.ColorHex, out Color parsedRemoteColor) ? parsedRemoteColor : Color.FromRgb(0x22, 0xD3, 0xEE);
                     var brush = new SolidColorBrush(c);
                     var pen = new Pen(brush, 2.0);
 

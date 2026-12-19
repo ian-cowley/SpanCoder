@@ -185,6 +185,12 @@ namespace SpanCoder.Engine
             }
 
             var engineHost = new EngineHost();
+            if (requireAuth)
+            {
+                // Remote (--listen) sessions are confined to an explicit workspace root (default: current directory).
+                string remoteRoot = Environment.GetEnvironmentVariable("SPANCODER_WORKSPACE_ROOT") ?? Directory.GetCurrentDirectory();
+                engineHost.AllowedWorkspaceRoot = remoteRoot;
+            }
             object socketLock = new object();
 
             // Subscribe to output events and write back to the socket

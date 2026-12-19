@@ -43,13 +43,48 @@ namespace SpanCoder.Extensions.HtmlPreview
             await RunAsync(port, manifestPath);
         }
 
+        private const string StrictPreviewCsp =
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none';\" />";
+
         internal static string GetPreviewContent(string activeContent)
         {
             if (string.IsNullOrEmpty(activeContent))
             {
-                return "<h1>No active document</h1><p>Open an HTML file to preview it.</p>";
+                return StrictPreviewCsp + "<h1>No active document</h1><p>Open an HTML file to preview it.</p>";
             }
-            return activeContent;
+
+            string sanitized = System.Text.RegularExpressions.Regex.Replace(
+                activeContent,
+                @"<script\b[^>]*>.*?</script>",
+                "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline,
+                TimeSpan.FromSeconds(1));
+            sanitized = System.Text.RegularExpressions.Regex.Replace(
+                sanitized,
+                @"<script\b[^>]*/?>|</script>",
+                "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromSeconds(1));
+            sanitized = System.Text.RegularExpressions.Regex.Replace(
+                sanitized,
+                @"<(?:iframe|object|embed|meta\s+http-equiv\s*=\s*[""']?refresh)\b[^>]*>",
+                "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromSeconds(1));
+            sanitized = System.Text.RegularExpressions.Regex.Replace(
+                sanitized,
+                @"\s+on[a-z0-9_-]+\s*=\s*(?:""[^""]*""|'[^']*'|[^\s>]+)",
+                "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromSeconds(1));
+            sanitized = System.Text.RegularExpressions.Regex.Replace(
+                sanitized,
+                @"(href|src|action|formaction)\s*=\s*(?:""\s*(?:javascript|vbscript):[^""]*""|'\s*(?:javascript|vbscript):[^']*'|(?:javascript|vbscript):[^\s>]+)",
+                "$1=\"#\"",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase,
+                TimeSpan.FromSeconds(1));
+
+            return StrictPreviewCsp + "\n" + sanitized;
         }
 
         internal static async Task RunAsync(int port, string manifestPath, CancellationToken cancellationToken = default)

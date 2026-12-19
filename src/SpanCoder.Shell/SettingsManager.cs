@@ -33,21 +33,6 @@ namespace SpanCoder.Shell
 
         static SettingsManager()
         {
-            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SPANCODER_SETTINGS_PATH")))
-            {
-                try
-                {
-                    if (File.Exists(SettingsFilePath))
-                    {
-                        File.Delete(SettingsFilePath);
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    SpanCoderDiagnostics.LogWarning($"[SettingsManager] Failed deleting custom settings file '{SettingsFilePath}': {ex.Message}");
-                }
-            }
-
             // Register built-in settings
             RegisterBuiltIn("editor.fontSize", "Editor Font Size", "integer", "14");
             RegisterBuiltIn("editor.fontFamily", "Editor Font Family", "string", "Consolas");

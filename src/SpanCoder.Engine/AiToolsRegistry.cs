@@ -18,7 +18,9 @@ namespace SpanCoder.Engine
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
         private static readonly string[] SensitiveEnvTokens =
         {
-            "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSPHRASE"
+            "KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PASSPHRASE",
+            "AUTH", "BEARER", "COOKIE", "PRIVATE", "CERT", "DATABASE_URL",
+            "CONNECTION_STRING", "SESSION", "DSN"
         };
 
         private static readonly StringComparison PathComparison = OperatingSystem.IsWindows()

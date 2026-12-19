@@ -311,6 +311,19 @@ namespace SpanCoder.Shell
             LoadExistingConfig();
         }
 
+        private static readonly char[] DisallowedTclChars = ['"', '{', '}', '[', ']', ';', '$', '\n', '\r', '\0'];
+
+        internal static string BuildOpenOcdProgramCommand(string interfaceFile, string targetFile, string prog)
+        {
+            if (string.IsNullOrWhiteSpace(prog))
+                prog = "build/firmware.elf";
+
+            if (prog.IndexOfAny(DisallowedTclChars) >= 0)
+                throw new ArgumentException("Program path contains disallowed Tcl metacharacters.", nameof(prog));
+
+            return $"openocd -f interface/{interfaceFile} -f target/{targetFile} -c \"program {prog} verify reset exit\"";
+        }
+
         private string BuildPresetCommand()
         {
             string board = _targetBoardComboBox.SelectedItem as string ?? "";
@@ -326,7 +339,11 @@ namespace SpanCoder.Shell
             else if (board.Contains("ESP32")) targetFile = "esp32.cfg";
 
             string prog = _programTextBox?.Text ?? "build/firmware.elf";
-            return $"openocd -f interface/{interfaceFile} -f target/{targetFile} -c \"program {prog} verify reset exit\"";
+            if (prog.IndexOfAny(DisallowedTclChars) >= 0)
+            {
+                return $"openocd -f interface/{interfaceFile} -f target/{targetFile} -c \"program build/firmware.elf verify reset exit\"";
+            }
+            return BuildOpenOcdProgramCommand(interfaceFile, targetFile, prog);
         }
 
         private void UpdateCommandPresets()

@@ -165,7 +165,7 @@ namespace SpanCoder.Tests
             var enginePsi = new ProcessStartInfo
             {
                 FileName = "wsl.exe",
-                Arguments = $"{wslPublishDir}/SpanCoder.Engine --listen --port {port} --token {ipcToken}",
+                Arguments = $"env SPANCODER_WORKSPACE_ROOT={wslWorkspaceDir} {wslPublishDir}/SpanCoder.Engine --listen --port {port} --token {ipcToken}",
                 UseShellExecute = false,
                 CreateNoWindow = true
             };

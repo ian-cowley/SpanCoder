@@ -1154,7 +1154,7 @@ namespace SpanCoder.Tests
                 Assert.Equal("127.0.0.1:5080", inputs[1].Text);
 
                 inputs[0].Text = "BobGuest";
-                inputs[1].Text = "10.20.30.40:7777";
+                inputs[1].Text = "198.51.100.40:7777";
                 inputs[2].Text = "join-tok";
 
                 var joinBtn = joinWin.GetLogicalDescendants().OfType<Button>().First(b => (b.Content as string) == "Join");
@@ -1163,7 +1163,7 @@ namespace SpanCoder.Tests
 
                 Assert.False(joinWin.IsCancelled);
                 Assert.Equal("BobGuest", joinWin.Username);
-                Assert.Equal("10.20.30.40", joinWin.HostIp);
+                Assert.Equal("198.51.100.40", joinWin.HostIp);
                 Assert.Equal(7777, joinWin.Port);
                 Assert.Equal("join-tok", joinWin.AuthToken);
             }
